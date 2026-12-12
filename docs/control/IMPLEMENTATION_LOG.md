@@ -1,3 +1,7 @@
+## 2026-12-12 — Session 07 staging acceptance
+
+The [corrective addendum](reviews/2026-12-12-session-07-prompt-integrity.md) governs isolated fixture verification at baseline `1ee9f1f`. Session 07 remains open and the historical Notification create remains held.
+
 ## 2026-10-21 — Approved fixture recovery in progress
 
 RUN_ID: `20261020T211445Z`. D-0036 authorizes the plan and three lanes. Prerequisite PR #122 merged as BASE_SHA `5b95386c5e42ec849d452691740b0179e5d9284d` after exact-head CI success. The prerequisite PostgreSQL-backed suite executed 5,244 tests with zero skips. API and console integration and the real fixture producer are separate recovery work, not Session 08 activation. Independent review and final integrated acceptance are required before a delivery claim. Final-tip receipts and the original 120-item ledger live under `/srv/work/evidence/20261020T211445Z/` and must identify their actual tested SHA.

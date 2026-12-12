@@ -32,6 +32,8 @@ from money_machine.agents.implementations.merchandising import (
 )
 from money_machine.agents.registry import AgentRegistry
 from money_machine.config.settings import AgentCommissioningState
+from money_machine.domain.models.product_spec import ColourToken, Hub
+from money_machine.domain.models.product_spec import ProductSpec as BuildSpec
 from money_machine.domain.services.claim_validation import validate_claims
 from money_machine.domain.services.listing_text import (
     TextSlot,
@@ -40,7 +42,7 @@ from money_machine.domain.services.listing_text import (
     normalize_text,
     render,
 )
-from tests.fixtures.merchandising import SHOP_NAME, consistent_request
+from tests.fixtures.merchandising import SHOP_NAME, consistent_request, distinct_variant_links
 from tests.fixtures.products import create_fixture_product_spec
 
 _AGENT = Path("src/money_machine/agents/implementations/merchandising.py")
@@ -1098,7 +1100,14 @@ def test_secret_link_stays_on_the_notion_domain() -> None:
         with pytest.raises(MerchandisingInputError, match="secret_links"):
             merchandise(broken, _MustNotGenerate())
     notes = "https://notes.notion.so/fixture"
-    copy = merchandise(_with_fact_value(request, "secret_links", notes))
+    copied = tuple(
+        variant.model_copy(update={"secret_link": notes}) if index == 0 else variant
+        for index, variant in enumerate(request.variants)
+    )
+    notes_request = _with_fact_value(request, "secret_links", notes).model_copy(
+        update={"variants": copied}
+    )
+    copy = merchandise(notes_request)
     how = next(
         section for section in copy.draft.description_sections if section.role == "how_it_works"
     )
@@ -1307,3 +1316,157 @@ def test_deleting_the_fact_gate_generates_a_page_count() -> None:
     with pytest.raises(module.__dict__["ClaimValidationClosed"]):
         module.__dict__["merchandise"](request, spy)
     assert spy.calls == MAX_CLAIM_ATTEMPTS
+
+
+def _with_variant_link(
+    request: MerchandisingInput, index: int, value: str | None
+) -> MerchandisingInput:
+    variants = tuple(
+        variant.model_copy(update={"secret_link": value}) if position == index else variant
+        for position, variant in enumerate(request.variants)
+    )
+    return request.model_copy(update={"variants": variants})
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        "http://fixture.notion.site/a",
+        "https://evil.example/a",
+        "https://user:pass@fixture.notion.site/a",
+        "https://fixture.notion.site/a\u200b",
+        "https://fixture.notion.site/a|https://fixture.notion.site/b",
+    ),
+)
+def test_each_variant_secret_link_is_strict(value: str) -> None:
+    request = _with_variant_link(consistent_request(), 1, value)
+    with pytest.raises(MerchandisingInputError, match="variant secret link"):
+        merchandise(request, _MustNotGenerate())
+
+
+def test_variant_secret_links_must_be_distinct() -> None:
+    from types import SimpleNamespace
+
+    from money_machine.application.fixture_product import merchandising_request
+
+    request = consistent_request()
+    first_link = request.variants[0].secret_link
+    assert first_link is not None
+    with pytest.raises(MerchandisingInputError, match="distinct"):
+        merchandise(_with_variant_link(request, 1, first_link), _MustNotGenerate())
+
+    links = ("https://fixture.notion.site/one", "https://fixture.notion.site/one")
+    built = SimpleNamespace(
+        fact_ledger=SimpleNamespace(
+            facts={"page_count": "42", "supported_devices": "Tablet|Phone"}
+        ),
+        variants=(
+            SimpleNamespace(name="Sage Green", secret_link=links[0]),
+            SimpleNamespace(name="Navy Blue", secret_link=links[1]),
+            SimpleNamespace(name="Rose Gold", secret_link="https://fixture.notion.site/three"),
+        ),
+    )
+    with pytest.raises(ValueError, match="distinct"):
+        merchandising_request(_build_spec(), built)
+
+
+def test_primary_secret_link_must_be_the_first_variant_link() -> None:
+    pairs = distinct_variant_links()
+    request = consistent_request(variant_links=pairs)
+    broken = _with_fact_value(request, "secret_links", pairs[1][1])
+    with pytest.raises(MerchandisingInputError, match="primary"):
+        merchandise(broken, _MustNotGenerate())
+
+
+def test_every_variant_needs_its_verified_secret_link() -> None:
+    request = _with_variant_link(consistent_request(), 2, None)
+    with pytest.raises(MerchandisingInputError, match="missing"):
+        merchandise(request, _MustNotGenerate())
+
+
+def _build_spec() -> BuildSpec:
+    from datetime import UTC, datetime
+    from decimal import Decimal
+    from uuid import uuid4
+
+    from money_machine.domain.models.common import EvidenceReference
+
+    spec_id = uuid4()
+    return BuildSpec(
+        spec_id=spec_id,
+        product_id=uuid4(),
+        workflow_id=uuid4(),
+        version=1,
+        producing_job_id=uuid4(),
+        producing_agent_run_id=uuid4(),
+        research_run_id=uuid4(),
+        identity="Modern Digital Planner",
+        base_category="Planners & Organizers",
+        buyer_problem="Stay organized with a reusable digital planning system",
+        title="Ultimate 2027 Digital Planner Bundle",
+        tier="mass",
+        real_price=Decimal("8.99"),
+        anchor_price=Decimal("14.99"),
+        currency="USD",
+        palette_name="Fixture palette",
+        palette_tokens=(
+            ColourToken(name="Sage Green", hex="#8A9A7B"),
+            ColourToken(name="Navy Blue", hex="#1B3A4B"),
+            ColourToken(name="Rose Gold", hex="#B76E79"),
+        ),
+        hubs=tuple(
+            Hub(name=name, description=f"{name} hub", page_count=5)
+            for name in (
+                "Daily Planning",
+                "Goal Tracking",
+                "Habit Builder",
+                "Budget Tracker",
+                "Meal Planner",
+                "Fitness Log",
+            )
+        ),
+        colour_variants=("Sage Green", "Navy Blue", "Rose Gold"),
+        flagship_feature="Hyperlinked navigation",
+        page_target_min=30,
+        page_target_max=60,
+        experiment_hypothesis="Fixture hypothesis",
+        concept_fingerprint="0" * 64,
+        rule_version="1.0.0",
+        evidence=(
+            EvidenceReference(
+                evidence_id=spec_id,
+                evidence_type="FIXTURE_GENERATED",
+                source_reference="tests/unit/agents/test_merchandising.py",
+                observed_at=datetime.now(UTC),
+                safe_summary="Fixture build spec",
+            ),
+        ),
+        created_at=datetime.now(UTC),
+    )
+
+
+def test_fixture_product_maps_each_built_variant_to_its_own_link() -> None:
+    from types import SimpleNamespace
+
+    from money_machine.application.fixture_product import merchandising_request
+
+    links = {
+        "Sage Green": "https://fixture.notion.site/variant-sage",
+        "Navy Blue": "https://fixture.notion.site/variant-navy",
+        "Rose Gold": "https://fixture.notion.site/variant-rose",
+    }
+    built = SimpleNamespace(
+        fact_ledger=SimpleNamespace(
+            facts={"page_count": "42", "supported_devices": "Tablet|Phone"}
+        ),
+        variants=tuple(
+            SimpleNamespace(name=name, secret_link=link) for name, link in links.items()
+        ),
+    )
+    request = merchandising_request(_build_spec(), built)
+    assert tuple((variant.name, variant.secret_link) for variant in request.variants) == tuple(
+        links.items()
+    )
+    secret_links = next(fact for fact in request.facts if fact.fact_key == "secret_links")
+    assert secret_links.fact_value == links["Sage Green"]
+    assert validate_claims(merchandise(request).draft, request).passed is True

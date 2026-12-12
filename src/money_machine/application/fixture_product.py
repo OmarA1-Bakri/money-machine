@@ -125,6 +125,11 @@ async def build_product(
 
 def merchandising_request(spec: BuildSpec, built) -> MerchandisingInput:
     """Project checked ledger facts and explicit fixture policies into typed claims."""
+    built_links = tuple(row.secret_link for row in built.variants)
+    if not built_links or any(not isinstance(link, str) or link == "" for link in built_links):
+        raise ValueError("variant secret link is missing")
+    if len(set(built_links)) != len(built_links):
+        raise ValueError("variant secret links are not distinct")
     product = merchandising_spec(spec)
     ledger = dict(built.fact_ledger.facts)
     # Devices remain explicitly unverified, as the existing QA records. No compatibility
@@ -169,6 +174,7 @@ def merchandising_request(spec: BuildSpec, built) -> MerchandisingInput:
             BuiltVariant(
                 name=row.name,
                 colour="#" + hashlib.sha256(row.name.encode()).hexdigest()[:6].upper(),
+                secret_link=row.secret_link,
             )
             for row in built.variants
         ),

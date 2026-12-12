@@ -17,6 +17,7 @@ from playwright.sync_api import sync_playwright
 from pydantic import TypeAdapter
 
 from money_machine.agents.contracts.merchandising import IMAGE_ROLES
+from money_machine.agents.implementations.merchandising import require_one_https_link
 from money_machine.assets.asset_lineage import BoundAsset, bind_asset
 from money_machine.assets.delivery_pdfs import render_gift_pdf, render_readme_pdf
 from money_machine.assets.design_tokens import listing_token_payload, load_tokens
@@ -51,18 +52,64 @@ def verify_bundle(directory: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def readme_links_for(secret_link: str, variant_count: int) -> tuple[str, ...]:
-    if variant_count < 1:
+def readme_links_for(
+    secret_link: str,
+    variant_links: tuple[tuple[str, str], ...],
+) -> tuple[str, ...]:
+    """The README order: each variant's own link, then the primary duplication link."""
+    if not variant_links:
         raise ValueError("fixture PDF expected links missing")
-    # Current templates link every variant and the final duplication instruction.
-    return (secret_link,) * (variant_count + 1)
+    links = tuple(link for _name, link in variant_links)
+    require_one_https_link(secret_link, label="fixture README primary link")
+    for link in links:
+        require_one_https_link(link, label="fixture README variant link")
+    if len(set(links)) != len(links):
+        raise ValueError("fixture README variant links must be distinct")
+    if links[0] != secret_link:
+        raise ValueError("fixture README primary link is not the first variant link")
+    return (*links, secret_link)
 
 
 def expected_readme_links(request) -> tuple[str, ...]:
     facts = [fact.fact_value for fact in request.facts if fact.fact_key == "secret_links"]
     if len(facts) != 1:
         raise ValueError("fixture PDF expected links missing")
-    return readme_links_for(facts[0], len(request.variants))
+    links: list[tuple[str, str]] = []
+    for variant in request.variants:
+        if variant.secret_link is None:
+            raise ValueError("fixture PDF variant links missing")
+        links.append((variant.name, variant.secret_link))
+    return readme_links_for(facts[0], tuple(links))
+
+
+def persisted_readme_links(
+    fact_value: dict[str, Any],
+    variant_names: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Reuse the mapping written with the checked facts, not a repeated first link."""
+    rows = fact_value.get("variant_links")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("fixture PDF variant mapping missing")
+    mapping: list[tuple[str, str]] = []
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or frozenset(row) != frozenset({"name", "secret_link"})
+            or not isinstance(row["name"], str)
+            or not isinstance(row["secret_link"], str)
+            or row["name"] == ""
+            or row["secret_link"] == ""
+        ):
+            raise ValueError("fixture PDF variant mapping is malformed")
+        mapping.append((row["name"], row["secret_link"]))
+    if len(mapping) != len(variant_names) or {name for name, _link in mapping} != set(
+        variant_names
+    ):
+        raise ValueError("fixture PDF variant mapping disagrees with persisted variants")
+    value = fact_value.get("value")
+    if not isinstance(value, str):
+        raise ValueError("fixture PDF checked facts missing")
+    return readme_links_for(value, tuple(mapping))
 
 
 def admit_delivery_pdf(pdf: bytes, expected: tuple[str, ...]) -> None:

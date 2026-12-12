@@ -285,6 +285,7 @@ class BuiltVariant(ContractModel):
 
     name: NonEmptyStr
     colour: VariantColour
+    secret_link: NonEmptyStr | None = None
 
 
 class PriceSaleData(ContractModel):

@@ -9,6 +9,7 @@ import re
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import yaml
@@ -36,7 +37,7 @@ from money_machine.assets.etsy_preflight import (
 )
 from money_machine.assets.fixture_bundle import (
     load_verified_assets,
-    readme_links_for,
+    persisted_readme_links,
     render_bundle,
     sha,
     validate_delivery_pdfs,
@@ -696,16 +697,22 @@ class FixtureRun:
                 )
             )
         for fact in request.facts:
+            stored_value: dict[str, Any] = {
+                "value": fact.fact_value,
+                "source": "checked_fixture_ledger_or_explicit_fixture_policy",
+            }
+            if fact.fact_key == "secret_links":
+                stored_value["variant_links"] = [
+                    {"name": variant.name, "secret_link": variant.secret_link}
+                    for variant in request.variants
+                ]
             session.add(
                 t.ProductFact(
                     id=fact.fact_id,
                     product_id=spec.product_id,
                     spec_id=spec.spec_id,
                     fact_key=fact.fact_key,
-                    fact_value={
-                        "value": fact.fact_value,
-                        "source": "checked_fixture_ledger_or_explicit_fixture_policy",
-                    },
+                    fact_value=stored_value,
                     verification_job_id=build_job.id,
                     verified_at=self.when,
                 )
@@ -867,7 +874,10 @@ class FixtureRun:
         ).all()
         if len(facts) != 1 or not variants:
             raise ValueError("fixture PDF checked facts missing")
-        expected = readme_links_for(facts[0].fact_value["value"], len(variants))
+        expected = persisted_readme_links(
+            facts[0].fact_value,
+            tuple(variant.variant_name for variant in variants),
+        )
         validate_delivery_pdfs(self.directory, expected)
 
     async def finish_delivery(self, session, workflow, version, rows, assets):

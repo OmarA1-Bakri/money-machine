@@ -31,16 +31,27 @@ from money_machine.assets.delivery_pdfs import (
     pdf_page_count,
     readme_blocks,
     refuse_unvalidated_copy,
+    refuse_variant_link_blocks,
     render_gift_pdf,
     render_readme_pdf,
 )
 from money_machine.assets.design_tokens import DesignTokens, listing_token_payload, load_tokens
+from money_machine.assets.fixture_bundle import (
+    admit_delivery_pdf,
+    expected_readme_links,
+    persisted_readme_links,
+    readme_links_for,
+)
 from money_machine.assets.listing_images import network_allowed
 from money_machine.assets.pdf_objects import link_annotations
 from money_machine.assets.pdf_text import page_texts
 from money_machine.domain.services.claim_validation import validate_claims
 from money_machine.domain.services.listing_text import TextSlot, render
-from tests.fixtures.merchandising import SECRET_LINK, consistent_request
+from tests.fixtures.merchandising import (
+    consistent_request,
+    distinct_variant_links,
+    variant_secret_link,
+)
 
 DELIVERY_PDF_PATH = (
     Path(__file__).resolve().parents[3] / "src" / "money_machine" / "assets" / "delivery_pdfs.py"
@@ -111,7 +122,7 @@ def chromium_installed() -> None:
 @pytest.fixture(scope="module")
 def scene(chromium_installed: None) -> _Scene:
     del chromium_installed
-    request = consistent_request()
+    request = consistent_request(variant_links=distinct_variant_links())
     copy = merchandise(request)
     assert validate_claims(copy.draft, request).passed is True
     return _Scene(request=request, copy=copy, tokens=load_tokens(listing_token_payload()))
@@ -198,20 +209,32 @@ def _expected_lineage(
     return text.encode("ascii")
 
 
+def _variant_links(request: MerchandisingInput) -> tuple[tuple[str, str], ...]:
+    links: list[tuple[str, str]] = []
+    for variant in request.variants:
+        assert variant.secret_link is not None
+        links.append((variant.name, variant.secret_link))
+    return tuple(links)
+
+
 def test_readme_is_two_pages_with_setup_and_access(scene: _Scene) -> None:
-    blocks = readme_blocks(scene.copy.draft, scene.request.rules.quantity)
+    blocks = readme_blocks(scene.copy.draft, scene.request)
     page_one = blocks[:4]
     page_two = blocks[4:]
-    assert page_one[0].text == f"Step 1. Open your template at {SECRET_LINK}."
-    assert page_one[1].text == f"Step 2. Duplicate the template at {SECRET_LINK}."
+    pairs = _variant_links(scene.request)
+    names = tuple(name for name, _link in pairs)
+    links = tuple(link for _name, link in pairs)
+    primary = links[0]
+    assert primary == variant_secret_link(names[0])
+    assert page_one[0].text == f"Step 1. Open your template at {primary}."
+    assert page_one[1].text == f"Step 2. Duplicate the template at {primary}."
     assert page_one[2].text.startswith("Step 3. Use the included resources: ")
     assert "Hyperlinked navigation" in page_one[2].text
     assert page_one[3].text == "Widgets: Today panel, Reminder list."
-    names = tuple(variant.name for variant in scene.request.variants)
     assert tuple(block.text for block in page_two[: len(names)]) == tuple(
-        f"Variant {name}. Access link: {SECRET_LINK}." for name in names
+        f"Variant {name}. Access link: {link}." for name, link in zip(names, links, strict=True)
     )
-    assert page_two[-3].text == f"Duplicate the template. Access link: {SECRET_LINK}."
+    assert page_two[-3].text == f"Duplicate the template. Access link: {primary}."
     assert page_two[-2].text == "Support channel: Email inbox."
     assert page_two[-1].text == "Please leave a review for Fieldnote Shop."
     assert all("Free gift" not in block.text for block in blocks)
@@ -220,7 +243,7 @@ def test_readme_is_two_pages_with_setup_and_access(scene: _Scene) -> None:
         (tuple(block.text for block in page_one), tuple(block.text for block in page_two)),
     )
     assert html.count('class="mm-pdf-page"') == 2
-    assert f'href="{SECRET_LINK}"' in html
+    assert f'href="{primary}"' in html
     rendered = _readme(scene)
     version = _draft_hash(scene.copy)
     expected = _expected_lineage(
@@ -242,6 +265,88 @@ def test_readme_is_two_pages_with_setup_and_access(scene: _Scene) -> None:
     assert rendered.lineage.output_sha256 == hashlib.sha256(rendered.pdf).hexdigest()
     assert expected in rendered.pdf
     assert b"D:20260101000000" in rendered.pdf
+
+
+def _swapped_link_uris(pdf: bytes, first: str, second: str) -> bytes:
+    """Swap two delivery targets, including the sentences that paint them."""
+    one = f"({first})".encode()
+    two = f"({second})".encode()
+    assert pdf.count(one) >= 1 and pdf.count(two) >= 1
+    return (
+        pdf.replace(one, b"(SWAP-FIRST)")
+        .replace(two, b"(SWAP-SECOND)")
+        .replace(b"(SWAP-FIRST)", two)
+        .replace(b"(SWAP-SECOND)", one)
+    )
+
+
+def test_each_variant_delivery_target_is_its_own_verified_link(scene: _Scene) -> None:
+    rendered = _readme(scene)
+    pairs = _variant_links(scene.request)
+    links = tuple(link for _name, link in pairs)
+    assert len(set(links)) == len(links)
+    expected = (*links, links[0])
+    assert expected_readme_links(scene.request) == expected
+    count, uris = link_annotations(rendered.pdf)
+    assert count == len(links) + 1
+    assert uris == expected
+    admit_delivery_pdf(rendered.pdf, expected)
+    swapped = _swapped_link_uris(rendered.pdf, links[0], links[1])
+    with pytest.raises(ValueError, match="links disagree"):
+        admit_delivery_pdf(swapped, expected)
+    reordered = (links[1], links[0], *links[2:], links[0])
+    with pytest.raises(ValueError, match="links disagree"):
+        admit_delivery_pdf(rendered.pdf, reordered)
+
+
+def test_a_variant_link_line_is_bound_to_its_own_variant(scene: _Scene) -> None:
+    blocks = readme_blocks(scene.copy.draft, scene.request)
+    pairs = _variant_links(scene.request)
+    links = tuple(link for _name, link in pairs)
+    first = blocks[4].model_copy(
+        update={"text": (f"Variant {scene.request.variants[0].name}. Access link: {links[1]}.")}
+    )
+    tampered = (blocks[0], blocks[1], blocks[2], blocks[3], first, *blocks[5:])
+    assert refuse_variant_link_blocks(tampered, scene.request) == "unsupported_claim"
+    assert refuse_variant_link_blocks(blocks, scene.request) is None
+
+
+def test_persisted_variant_mapping_drives_reuse_checks(scene: _Scene) -> None:
+    pairs = _variant_links(scene.request)
+    links = tuple(link for _name, link in pairs)
+    names = tuple(name for name, _link in pairs)
+    persisted = {
+        "value": links[0],
+        "variant_links": [{"name": name, "secret_link": link} for name, link in pairs],
+    }
+    assert persisted_readme_links(persisted, names) == (*links, links[0])
+    assert readme_links_for(links[0], pairs) == persisted_readme_links(persisted, names)
+    missing = dict(persisted, variant_links=persisted["variant_links"][:-1])
+    with pytest.raises(ValueError, match="mapping"):
+        persisted_readme_links(missing, names)
+    duplicated = dict(
+        persisted,
+        variant_links=[persisted["variant_links"][0], *persisted["variant_links"][:-1]],
+    )
+    with pytest.raises(ValueError, match="mapping"):
+        persisted_readme_links(duplicated, names)
+    wrong_primary = dict(persisted, value=links[1])
+    with pytest.raises(ValueError, match="primary"):
+        persisted_readme_links(wrong_primary, names)
+    assert readme_links_for(links[0], ((names[0], links[0]),)) == (links[0], links[0])
+
+
+def test_persisted_variant_mapping_rejects_shared_links(scene: _Scene) -> None:
+    pairs = _variant_links(scene.request)
+    primary = pairs[0][1]
+    names = tuple(name for name, _link in pairs)
+    persisted = {
+        "value": primary,
+        "variant_links": [{"name": name, "secret_link": primary} for name in names],
+    }
+
+    with pytest.raises(ValueError, match="variant links must be distinct"):
+        persisted_readme_links(persisted, names)
 
 
 def test_gift_is_one_page_without_a_paid_link(scene: _Scene) -> None:
@@ -419,7 +524,7 @@ def _long_readme(scene: _Scene) -> tuple[MerchandisingInput, ListingCopy]:
     request = request.model_copy(update={"notification_dashboard": dashboard})
     copy = merchandise(request)
     assert validate_claims(copy.draft, request).passed is True
-    widgets = readme_blocks(copy.draft, request.rules.quantity)[3].text
+    widgets = readme_blocks(copy.draft, request)[3].text
     assert len(widgets) > 500
     return request, copy
 
