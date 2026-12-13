@@ -68,6 +68,17 @@ class EventDispatcher:
                 occurred_at=occurred_at,
             )
 
+        if event_name in {EventName.BUILD_QA_PASSED, EventName.BUILD_QA_FAILED}:
+            return await self.factory.dispatch_qa_verdict(
+                event_name=event_name,
+                workflow_id=workflow_id,
+                parent_job_id=job_id,
+                aggregate_id=aggregate_id,
+                aggregate_type=aggregate_type,
+                payload=payload or {},
+                occurred_at=occurred_at,
+            )
+
         dedupe_key = self._dedupe_key(event_name, aggregate_id, workflow_id, job_id)
         event_already_existed = False
         if event_name is EventName.ASSETS_COMPLETED and aggregate_type == "Job":

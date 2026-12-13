@@ -27,6 +27,10 @@ from tests.integration.factories import (
     make_shop,
     make_workflow,
 )
+from tests.integration.test_seed import (
+    assert_canonical_prompt_inventory,
+    prompt_inventory,
+)
 
 
 async def test_evidence_citations_are_persistable_and_linked(session: AsyncSession) -> None:
@@ -323,11 +327,10 @@ async def test_concurrent_seeding_converges_without_error(
         agents = (
             await check.execute(select(func.count()).select_from(AgentDefinition))
         ).scalar_one()
-        prompts = (
-            await check.execute(select(func.count()).select_from(PromptVersion))
-        ).scalar_one()
+        prompts = await prompt_inventory(check)
     assert agents == 16
-    assert prompts == 19  # 16 impl + A01 + A02 + A07 agent prompts
+    # The exact inventory, so concurrent seeding cannot duplicate or drop a prompt.
+    assert_canonical_prompt_inventory(prompts)
 
 
 async def test_an_orphan_table_is_reported_as_drift(

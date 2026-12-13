@@ -110,6 +110,19 @@ class TestYamlDrivenSuccessors:
             )
         mock_uow.session.add.assert_not_called()
 
+    @pytest.mark.parametrize("event", [EventName.BUILD_QA_PASSED, EventName.BUILD_QA_FAILED])
+    async def test_qa_verdict_cannot_use_evidence_free_factory(self, event: EventName) -> None:
+        mock_uow = MagicMock()
+        with pytest.raises(ValueError, match="requires validated event dispatch"):
+            await SuccessorFactory(mock_uow).create_successors(
+                event_name=event,
+                workflow_id=UUID(int=1),
+                parent_job_id=UUID(int=2),
+                aggregate_id=UUID(int=3),
+                aggregate_type="products",
+            )
+        mock_uow.session.add.assert_not_called()
+
     async def test_creates_multiple_successors_for_parallel_events(self) -> None:
         """Events with multiple successors create all of them."""
         mock_uow = MagicMock()

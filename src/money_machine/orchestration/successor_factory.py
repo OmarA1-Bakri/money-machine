@@ -30,7 +30,11 @@ from money_machine.application.build_settlement import (
     BuildSettlementError,
     verify_settled_primary_build,
 )
-from money_machine.domain.enums import AutonomyMode, DecisionType, ProductLifecycleState
+from money_machine.application.primary_qa_dispatch import (
+    PrimaryQADispatchError,
+    verify_primary_qa_pass,
+)
+from money_machine.domain.enums import AutonomyMode, DecisionType, JobStatus, ProductLifecycleState
 from money_machine.domain.events import EventName
 from money_machine.domain.models.portfolio import PortfolioDecision
 from money_machine.orchestration.transition_guard import require_successor_spawn
@@ -257,7 +261,9 @@ class SuccessorFactory:
         parent = await session.get(Job, parent_job_id, populate_existing=True, with_for_update=True)
         if parent is None or parent.workflow_id != workflow_id:
             raise BuildSettlementError("BUILD_COMPLETED requires the build job in its workflow")
-        build = await verify_settled_primary_build(session, job=parent, payload=payload)
+        build = await verify_settled_primary_build(
+            session, job=parent, payload=payload, event_occurred_at=occurred_at
+        )
         (manifest,) = build.artifacts
         key = f"{EventName.BUILD_COMPLETED}:{parent.id}:{workflow_id}:{parent.id}"
         event = await self.uow.events.by_dedupe_key(key)
@@ -276,6 +282,20 @@ class SuccessorFactory:
                         (Job.job_type == qa_type)
                         & (Job.input["parent_job_id"].astext == str(parent.id)),
                     )
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        # The JSON aliases above miss a QA row that records no parent in its input and is
+        # linked to this build only by a durable dependency. Count every dependency-linked
+        # ProductQAJob, satisfied or not, so an alias cannot hide beside the canonical row.
+        dependent = (
+            await session.scalars(
+                select(Job)
+                .join(JobDependency, JobDependency.job_id == Job.id)
+                .where(
+                    JobDependency.depends_on_job_id == parent.id,
+                    Job.job_type == qa_type,
                 )
                 .execution_options(populate_existing=True)
             )
@@ -315,9 +335,13 @@ class SuccessorFactory:
                 or len(dependencies) != 1
                 or dependencies[0].depends_on_job_id != parent.id
                 or dependencies[0].satisfied_at != event.occurred_at
+                or len(dependent) != 1
+                or dependent[0].id != qa.id
             ):
                 raise BuildSettlementError("build replay conflicts with the stored QA lineage")
             return ()
+        if dependent:
+            raise BuildSettlementError("build completion conflicts with a durable dependent QA job")
 
         async with session.begin_nested():
             await self.uow.events.append(
@@ -532,6 +556,415 @@ class SuccessorFactory:
             await session.flush()
         return qa
 
+    async def dispatch_qa_verdict(
+        self,
+        *,
+        event_name: EventName,
+        workflow_id: UUID | None,
+        parent_job_id: UUID | None,
+        aggregate_id: UUID,
+        aggregate_type: str,
+        payload: dict[str, object],
+        occurred_at: datetime,
+    ) -> tuple[UUID, ...]:
+        """Route canonical A09 PASS and the isolated fixture verdicts."""
+        from money_machine.persistence.tables import Job
+
+        if (
+            event_name not in {EventName.BUILD_QA_PASSED, EventName.BUILD_QA_FAILED}
+            or workflow_id is None
+            or parent_job_id is None
+        ):
+            raise PrimaryQADispatchError("QA verdict requires its parent job and workflow")
+        session = self.uow.session
+        parent = await session.get(Job, parent_job_id, populate_existing=True, with_for_update=True)
+        qa_type = "ProductQAJob"
+        qa_def = _job_definition(qa_type)
+        mode = AutonomyMode.SIMULATION.value
+        if (
+            parent is None
+            or parent.workflow_id != workflow_id
+            or parent.job_type != qa_type
+            or parent.owner_agent_id != "A09"
+            or parent.status != JobStatus.SUCCEEDED
+            or parent.lease_owner is not None
+            or parent.lease_expires_at is not None
+            or parent.object_type != "products"
+            or parent.allowed_mode != mode
+            or parent.side_effect_class != qa_def.side_effect_class
+            or parent.retry_class != qa_def.retry_class
+        ):
+            raise PrimaryQADispatchError(
+                "QA verdict requires a successful released simulation A09 job"
+            )
+        if aggregate_type == "products":
+            if payload:
+                raise PrimaryQADispatchError("Fixture QA verdict requires an empty payload")
+            return await self._dispatch_fixture_qa_verdict(
+                parent, event_name, occurred_at, product_id=aggregate_id
+            )
+        if (
+            event_name is not EventName.BUILD_QA_PASSED
+            or aggregate_type != "Job"
+            or aggregate_id != parent.id
+        ):
+            raise PrimaryQADispatchError("Primary QA dispatch requires PASS on its Job aggregate")
+
+        variant_type = "VariantBuildJob"
+        definition = _job_definition(variant_type)
+        if (
+            load_event_successor_map().get(event_name) != [variant_type]
+            or event_name not in qa_def.admitted_events
+            or qa_def.owner_agent_id != "A09"
+            or mode not in qa_def.allowed_modes
+            or "ProductQAResult" not in qa_def.output_contracts
+            or variant_type not in qa_def.successor_job_types
+            or definition.owner_agent_id != "A08"
+            or mode not in definition.allowed_modes
+            or "BuildResult" not in definition.output_contracts
+        ):
+            raise PrimaryQADispatchError(
+                "Workflow configuration does not admit simulation variants"
+            )
+        parent_input = parent.input.get("parent_job_id")
+        if not isinstance(parent_input, str):
+            raise PrimaryQADispatchError("QA job lacks the canonical A07 build pin")
+        try:
+            build_id = UUID(parent_input)
+        except ValueError:
+            raise PrimaryQADispatchError("QA job lacks the canonical A07 build pin") from None
+        if (
+            parent.id
+            != self._derive_successor_job_id(
+                workflow_id=workflow_id, parent_job_id=build_id, job_type=qa_type
+            )
+            or parent.idempotency_key != f"{qa_type}:{workflow_id}:{build_id}"
+            or parent.success_contract != {"output_model": "ProductQAResult"}
+        ):
+            raise PrimaryQADispatchError("QA verdict requires the canonical A09 job identity")
+        spec, run_id, qa_result_id = await verify_primary_qa_pass(
+            session, job=parent, payload=payload, occurred_at=occurred_at
+        )
+        variant = Job(
+            id=self._derive_successor_job_id(
+                workflow_id=workflow_id, parent_job_id=parent.id, job_type=variant_type
+            ),
+            workflow_id=workflow_id,
+            job_type=variant_type,
+            object_type="products",
+            object_id=spec.product_id,
+            owner_agent_id=definition.owner_agent_id,
+            status="PENDING",
+            input={
+                **payload,
+                "parent_job_id": str(parent.id),
+                "spec_id": str(spec.spec_id),
+                "spec_version": spec.version,
+            },
+            success_contract={"output_model": "BuildResult"},
+            scheduled_at=occurred_at,
+            idempotency_key=f"{variant_type}:{workflow_id}:{parent.id}",
+            side_effect_class=definition.side_effect_class,
+            retry_class=definition.retry_class,
+            allowed_mode=mode,
+        )
+        return await self._persist_primary_variant(variant, parent, run_id, qa_result_id, payload)
+
+    async def _persist_primary_variant(
+        self,
+        variant: Job,
+        parent: Job,
+        run_id: UUID,
+        qa_result_id: UUID,
+        payload: dict[str, object],
+    ) -> tuple[UUID, ...]:
+        from money_machine.persistence.tables import Event, Job, JobDependency
+
+        session = self.uow.session
+        event_name = EventName.BUILD_QA_PASSED
+        key = f"{event_name}:{parent.id}:{parent.workflow_id}:{parent.id}"
+        occurred_at = variant.scheduled_at
+        events = (
+            await session.scalars(
+                select(Event)
+                .where(
+                    or_(
+                        Event.dedupe_key == key,
+                        Event.event_name.in_((event_name, EventName.BUILD_QA_FAILED))
+                        & or_(
+                            Event.job_id == parent.id,
+                            (Event.aggregate_type == "Job") & (Event.aggregate_id == parent.id),
+                            Event.agent_run_id == run_id,
+                        ),
+                    )
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        existing = (
+            await session.scalars(
+                select(Job)
+                .where(
+                    or_(
+                        Job.id == variant.id,
+                        Job.idempotency_key == variant.idempotency_key,
+                        (Job.job_type == variant.job_type)
+                        & or_(
+                            Job.input["parent_job_id"].astext == str(parent.id),
+                            Job.input["qa_result_id"].astext == str(qa_result_id),
+                            Job.input["agent_run_id"].astext == str(run_id),
+                        ),
+                    )
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        # The JSON aliases above miss a VariantBuildJob that records no parent in its
+        # input and is linked to this A09 job only by a durable dependency. Count every
+        # dependency-linked variant, satisfied or not, so an alias cannot coexist with
+        # the single canonical successor.
+        dependent = (
+            await session.scalars(
+                select(Job)
+                .join(JobDependency, JobDependency.job_id == Job.id)
+                .where(
+                    JobDependency.depends_on_job_id == parent.id,
+                    Job.job_type == variant.job_type,
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        if events or existing:
+            if len(events) != 1 or len(existing) != 1:
+                raise PrimaryQADispatchError("QA PASS replay has conflicting or partial lineage")
+            (event,), (saved,) = events, existing
+            dependencies = (
+                await session.scalars(
+                    select(JobDependency)
+                    .where(JobDependency.job_id == saved.id)
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+            if (
+                event.event_name != event_name
+                or event.dedupe_key != key
+                or event.aggregate_type != "Job"
+                or event.aggregate_id != parent.id
+                or event.job_id != parent.id
+                or event.workflow_id != parent.workflow_id
+                or event.agent_run_id != run_id
+                or event.occurred_at != occurred_at
+                or event.payload != payload
+                or any(
+                    getattr(saved, field) != getattr(variant, field)
+                    for field in (
+                        "id",
+                        "workflow_id",
+                        "idempotency_key",
+                        "job_type",
+                        "object_type",
+                        "object_id",
+                        "owner_agent_id",
+                        "allowed_mode",
+                        "success_contract",
+                        "side_effect_class",
+                        "retry_class",
+                        "scheduled_at",
+                    )
+                )
+                or not strict_json_equal(saved.input, variant.input)
+                or len(dependencies) != 1
+                or dependencies[0].depends_on_job_id != parent.id
+                or dependencies[0].satisfied_at != occurred_at
+                or len(dependent) != 1
+                or dependent[0].id != saved.id
+            ):
+                raise PrimaryQADispatchError(
+                    "QA PASS replay conflicts with the stored variant lineage"
+                )
+            return ()
+        if dependent:
+            raise PrimaryQADispatchError("QA PASS conflicts with a durable dependent successor")
+        async with session.begin_nested():
+            await self.uow.events.append(
+                event_name=event_name,
+                aggregate_type="Job",
+                aggregate_id=parent.id,
+                workflow_id=parent.workflow_id,
+                job_id=parent.id,
+                agent_run_id=run_id,
+                payload=payload,
+                dedupe_key=key,
+                occurred_at=occurred_at,
+            )
+            session.add(variant)
+            await session.flush()
+            session.add(
+                JobDependency(
+                    job_id=variant.id, depends_on_job_id=parent.id, satisfied_at=occurred_at
+                )
+            )
+            await session.flush()
+        return (variant.id,)
+
+    async def _dispatch_fixture_qa_verdict(
+        self, parent: Job, event_name: EventName, occurred_at: datetime, *, product_id: UUID
+    ) -> tuple[UUID, ...]:
+        from money_machine.application.fixture_run import fixture_run_namespace
+        from money_machine.persistence.tables import AgentRun, Product, Shop, WorkflowRun
+
+        session = self.uow.session
+        workflow_id = parent.workflow_id
+        workflow = await session.get(WorkflowRun, workflow_id, populate_existing=True)
+        product = await session.get(Product, product_id, populate_existing=True)
+        if (
+            workflow is None
+            or workflow.workflow_type != "fixture_recovery"
+            or product is None
+            or product.workflow_id != workflow_id
+            or product.shop_id != workflow.shop_id
+            or parent.success_contract != {"output_model": "AgentResult"}
+        ):
+            raise PrimaryQADispatchError(
+                "Product aggregate requires an isolated fixture QA verdict"
+            )
+        shop = await session.get(Shop, workflow.shop_id, populate_existing=True)
+        if shop is None or not shop.name.startswith("fixture:"):
+            raise PrimaryQADispatchError("Fixture QA requires its fixture shop")
+        run_id = shop.name.removeprefix("fixture:")
+        if fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id) is None:
+            raise PrimaryQADispatchError("Fixture QA requires a valid fixture run")
+        namespace = fixture_run_namespace(run_id)
+        if workflow_id != uuid5(namespace, "workflow") or product_id != uuid5(namespace, "product"):
+            raise PrimaryQADispatchError("Fixture QA requires the deterministic fixture identity")
+        build_id = uuid5(namespace, "ProductBuildJob")
+        first_qa_id = self._derive_successor_job_id(
+            workflow_id=workflow_id, parent_job_id=build_id, job_type="ProductQAJob"
+        )
+        repair_id = self._derive_successor_job_id(
+            workflow_id=workflow_id, parent_job_id=first_qa_id, job_type="BuildRepairJob"
+        )
+        retest_id = self._derive_successor_job_id(
+            workflow_id=workflow_id, parent_job_id=repair_id, job_type="ProductQAJob"
+        )
+        handoff = await self.uow.events.by_dedupe_key(f"fixture-qa:BUILD_COMPLETED:{build_id}")
+        fixture_input = {
+            "mode": "fixture",
+            "run_id": run_id,
+            "spec_id": str(uuid5(namespace, "spec")),
+        }
+        if (
+            handoff is None
+            or handoff.event_name != EventName.BUILD_COMPLETED
+            or handoff.workflow_id != workflow_id
+            or handoff.aggregate_type != "products"
+            or handoff.aggregate_id != product_id
+            or handoff.job_id != build_id
+            or handoff.agent_run_id is not None
+            or handoff.payload != fixture_input
+        ):
+            raise PrimaryQADispatchError("Fixture QA requires its recorded fixture build handoff")
+        if parent.id == first_qa_id and parent.object_id == product_id:
+            source_id = build_id
+            expected_input = {**fixture_input, "parent_job_id": str(build_id)}
+        elif (
+            parent.id == retest_id
+            and event_name is EventName.BUILD_QA_PASSED
+            and parent.object_id in {workflow_id, product_id}
+        ):
+            # The generic fixture retest was historically created with a workflow object ID.
+            source_id = repair_id
+            expected_input = {"parent_job_id": str(repair_id)}
+            repair = await self.uow.events.by_dedupe_key(
+                f"REPAIR_APPLIED:{product_id}:{workflow_id}:{repair_id}"
+            )
+            if (
+                repair is None
+                or repair.event_name != EventName.REPAIR_APPLIED
+                or repair.workflow_id != workflow_id
+                or repair.job_id != repair_id
+                or repair.aggregate_type != "products"
+                or repair.aggregate_id != product_id
+                or repair.payload
+            ):
+                raise PrimaryQADispatchError("Fixture QA retest requires the recorded repair")
+        else:
+            raise PrimaryQADispatchError(
+                "Fixture QA verdict does not belong to its build or retest"
+            )
+        if (
+            parent.idempotency_key != f"ProductQAJob:{workflow_id}:{source_id}"
+            or parent.input != expected_input
+        ):
+            raise PrimaryQADispatchError("Fixture QA job disagrees with its handoff")
+        runs = (
+            await session.scalars(
+                select(AgentRun)
+                .where(
+                    AgentRun.job_id == parent.id,
+                    AgentRun.agent_id == "A09",
+                    AgentRun.status == "SUCCESS",
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        verdict = "PASS" if event_name is EventName.BUILD_QA_PASSED else "FAIL_REPAIRABLE"
+        if (
+            len(runs) != 1
+            or runs[0].completed_at is None
+            or not strict_json_equal(
+                runs[0].output,
+                {
+                    "verdict": verdict,
+                    "execution_kind": "deterministic_fixture_library",
+                    "prompt_used": False,
+                },
+            )
+        ):
+            raise PrimaryQADispatchError("Fixture QA verdict requires the observed fixture result")
+        job_type = "VariantBuildJob" if verdict == "PASS" else "BuildRepairJob"
+        if (
+            load_event_successor_map().get(event_name) != [job_type]
+            or _job_definition(job_type).allowed_modes[0] != AutonomyMode.SIMULATION
+        ):
+            raise PrimaryQADispatchError(
+                "Workflow configuration does not admit this fixture successor"
+            )
+        key = f"{event_name}:{product_id}:{workflow_id}:{parent.id}"
+        existing = await self.uow.events.by_dedupe_key(key)
+        if existing is not None:
+            if (
+                existing.event_name != event_name
+                or existing.workflow_id != workflow_id
+                or existing.job_id != parent.id
+                or existing.agent_run_id is not None
+                or existing.aggregate_type != "products"
+                or existing.aggregate_id != product_id
+                or existing.payload
+            ):
+                raise PrimaryQADispatchError(
+                    "Fixture QA replay disagrees with the recorded verdict"
+                )
+            return ()
+        async with session.begin_nested():
+            await self.uow.events.append(
+                event_name=event_name,
+                aggregate_type="products",
+                aggregate_id=product_id,
+                workflow_id=workflow_id,
+                job_id=parent.id,
+                occurred_at=occurred_at,
+                dedupe_key=key,
+            )
+            job_id = await self._create_successor_job(
+                workflow_id=workflow_id,
+                parent_job_id=parent.id,
+                aggregate_id=product_id,
+                job_type=job_type,
+                occurred_at=occurred_at,
+            )
+        return (job_id,)
+
     async def create_successors(
         self,
         *,
@@ -560,6 +993,8 @@ class SuccessorFactory:
             raise BuildDispatchError("DEDUPE_PASSED requires validated event dispatch")
         if event_name is EventName.BUILD_COMPLETED:
             raise BuildSettlementError("BUILD_COMPLETED requires validated event dispatch")
+        if event_name in {EventName.BUILD_QA_PASSED, EventName.BUILD_QA_FAILED}:
+            raise PrimaryQADispatchError("QA verdict requires validated event dispatch")
         if occurred_at is None:
             occurred_at = datetime.now(UTC)
 
@@ -575,6 +1010,8 @@ class SuccessorFactory:
             )
 
         successor_job_types = successor_map[event_key]
+        if {"VariantBuildJob", "BuildRepairJob"}.intersection(successor_job_types):
+            raise PrimaryQADispatchError("QA successor requires validated event dispatch")
 
         # Empty list means no successors (valid, return empty tuple)
         if not successor_job_types:

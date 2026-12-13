@@ -20,6 +20,9 @@ from money_machine.agents.implementations.notion_product_builder import (
     BUILD_VERSION,
 )
 from money_machine.agents.implementations.notion_variants import load_variant_checkpoint
+from money_machine.agents.implementations.simulated_product_qa import (
+    _parse_checkpoint as parse_primary_qa_checkpoint,  # pyright: ignore[reportPrivateUsage]
+)
 from money_machine.domain.enums import AgentRunStatus, AutonomyMode, JobStatus
 from money_machine.domain.events import EventName
 from money_machine.domain.models._base import (
@@ -53,6 +56,12 @@ class _EvidenceDigest(ContractModel):
 
     byte_size: NonNegativeInt
     sha256: Sha256Hex
+
+
+class _ManifestMembers(ContractModel):
+    """File identities verified during successful A07 settlement."""
+
+    files: dict[str, _EvidenceDigest]
 
 
 class _PinnedBuild(ContractModel):
@@ -101,6 +110,8 @@ class _VerifiedBuildEvidence:
     started_at: datetime
     completed_at: datetime
     evidence: tuple[_VerifiedFile, ...]
+    snapshot: bytes
+    checkpoint: bytes
 
 
 async def lock_build_lease(
@@ -199,6 +210,41 @@ def _parse_run_times(raw: bytes) -> tuple[datetime, datetime]:
     return started_at, completed_at
 
 
+def _manifest_bytes(
+    job: t.Job, build: BuildResult, spec: ProductSpec, members: _ManifestMembers
+) -> bytes:
+    (artifact,) = build.artifacts
+    manifest = {
+        "execution_mode": AutonomyMode.SIMULATION.value,
+        "inference_performed": False,
+        "schema_version": 1,
+        "producing_job_id": str(job.id),
+        "producing_agent_run_id": str(artifact.producing_agent_run_id),
+        "parent_job_id": job.input["parent_job_id"],
+        "dedupe_result_id": job.input["dedupe_result_id"],
+        "workflow_id": str(build.workflow_id),
+        "product_id": str(build.product_id),
+        "spec_id": str(build.spec_id),
+        "spec_version": spec.version,
+        "build_kind": build.build_kind,
+        "checkpoint_names": list(build.checkpoint_names),
+        "files": {
+            name: {"byte_size": entry.byte_size, "sha256": entry.sha256}
+            for name, entry in members.files.items()
+        },
+    }
+    return (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
+
+
+def _manifest_members(evidence: tuple[_VerifiedFile, ...]) -> _ManifestMembers:
+    return _ManifestMembers(
+        files={
+            entry.name: _EvidenceDigest(byte_size=entry.byte_size, sha256=entry.sha256)
+            for entry in evidence
+        }
+    )
+
+
 def _verify_manifest(
     job: t.Job,
     build: BuildResult,
@@ -207,6 +253,7 @@ def _verify_manifest(
     *,
     run_started_at: datetime,
     run_completed_at: datetime,
+    qa_readback: bool = False,
 ) -> _VerifiedBuildEvidence:
     from money_machine.application.fixture_product import SPEC_BINDING
 
@@ -229,45 +276,32 @@ def _verify_manifest(
         )
     if not run_started_at <= started_at <= completed_at <= run_completed_at:
         raise BuildSettlementError("build observation is not inside its producing run")
-    evidence: list[_VerifiedFile] = []
-    for name in ("build-checkpoint.json", "fixture-notion.json", SPEC_BINDING):
-        data = _read_local(directory / name)
-        evidence.append(
-            _VerifiedFile(name=name, byte_size=len(data), sha256=sha256(data).hexdigest())
-        )
-    evidence.append(
-        _VerifiedFile(
-            name=times.name,
-            byte_size=len(times_raw),
-            sha256=times_sha256,
-        )
-    )
-    expected = {
-        "execution_mode": AutonomyMode.SIMULATION.value,
-        "inference_performed": False,
-        "schema_version": 1,
-        "producing_job_id": str(job.id),
-        "producing_agent_run_id": str(artifact.producing_agent_run_id),
-        "parent_job_id": job.input["parent_job_id"],
-        "dedupe_result_id": job.input["dedupe_result_id"],
-        "workflow_id": str(build.workflow_id),
-        "product_id": str(build.product_id),
-        "spec_id": str(build.spec_id),
-        "spec_version": spec.version,
-        "build_kind": build.build_kind,
-        "checkpoint_names": list(build.checkpoint_names),
-        "files": {
-            entry.name: {"byte_size": entry.byte_size, "sha256": entry.sha256} for entry in evidence
-        },
+    files = {
+        name: _read_local(directory / name)
+        for name in ("build-checkpoint.json", "fixture-notion.json", SPEC_BINDING)
     }
-    if raw != (json.dumps(expected, sort_keys=True, indent=2) + "\n").encode():
+    files[times.name] = times_raw
+    evidence = tuple(
+        _VerifiedFile(name=name, byte_size=len(data), sha256=sha256(data).hexdigest())
+        for name, data in files.items()
+    )
+    if raw != _manifest_bytes(job, build, spec, _manifest_members(evidence)):
         raise BuildSettlementError("manifest identity or evidence files disagree with the build")
     if (
-        _read_local(directory / SPEC_BINDING)
+        files[SPEC_BINDING]
         != (json.dumps(spec.model_dump(mode="json"), sort_keys=True, indent=2) + "\n").encode()
     ):
         raise BuildSettlementError("manifest binds a different product specification")
-    checkpoint, _ = load_variant_checkpoint(directory / "build-checkpoint.json")
+    checkpoint_bytes = files["build-checkpoint.json"]
+    if qa_readback:
+        try:
+            checkpoint = parse_primary_qa_checkpoint(checkpoint_bytes)
+        except ValueError as error:
+            raise BuildSettlementError(
+                "manifest checkpoint is not valid primary QA evidence"
+            ) from error
+    else:
+        checkpoint, _ = load_variant_checkpoint(directory / "build-checkpoint.json")
     if (
         checkpoint.spec_id != str(spec.spec_id)
         or checkpoint.product_id != str(spec.product_id)
@@ -291,7 +325,9 @@ def _verify_manifest(
         times_byte_size=len(times_raw),
         started_at=started_at,
         completed_at=completed_at,
-        evidence=tuple(evidence),
+        evidence=evidence,
+        snapshot=files["fixture-notion.json"],
+        checkpoint=checkpoint_bytes,
     )
 
 
@@ -563,6 +599,10 @@ async def stage_primary_build(
     ):
         raise BuildSettlementError("build job already has a persisted Notion build")
     (artifact,) = build.artifacts
+    run.output = {
+        **run.output,
+        "verified_manifest_members": _manifest_members(evidence.evidence).model_dump(mode="json"),
+    }
     session.add(t.Artifact(id=artifact.artifact_id, **_artifact_fields(artifact)))
     session.add(
         t.NotionBuild(
@@ -690,9 +730,26 @@ async def stage_rolled_back_build_dispatch(
 
 
 async def verify_settled_primary_build(
-    session: AsyncSession, *, job: t.Job, payload: dict[str, object]
+    session: AsyncSession,
+    *,
+    job: t.Job,
+    payload: dict[str, object],
+    event_occurred_at: datetime | None = None,
 ) -> BuildResult:
     """Require durable build, run and artifact lineage before dispatching QA."""
+    build, _ = await _verify_settled_primary_build(
+        session, job=job, payload=payload, event_occurred_at=event_occurred_at
+    )
+    return build
+
+
+async def _verify_settled_primary_build(
+    session: AsyncSession,
+    *,
+    job: t.Job,
+    payload: dict[str, object],
+    event_occurred_at: datetime | None,
+) -> tuple[BuildResult, t.AgentRun]:
     if (
         job.status != JobStatus.SUCCEEDED
         or job.lease_owner is not None
@@ -740,10 +797,95 @@ async def verify_settled_primary_build(
         raise BuildSettlementError("BUILD_COMPLETED requires the exact run-linked Notion build")
     if not run.started_at <= notion.created_at <= notion.completed_at <= run.completed_at:
         raise BuildSettlementError("settled build timestamps disagree with its producing run")
+    if event_occurred_at is not None and event_occurred_at < run.completed_at:
+        raise BuildSettlementError("BUILD_COMPLETED event precedes its producing run's completion")
     (reference,) = build.artifacts
     artifact = await session.get(t.Artifact, reference.artifact_id, populate_existing=True)
     if artifact is None or any(
         getattr(artifact, field) != value for field, value in _artifact_fields(reference).items()
     ):
         raise BuildSettlementError("BUILD_COMPLETED requires the exact run-linked artifact")
-    return build
+    return build, run
+
+
+async def verify_settled_primary_build_members(
+    session: AsyncSession,
+    *,
+    job: t.Job,
+    payload: dict[str, object],
+    spec: ProductSpec,
+    event_occurred_at: datetime,
+) -> tuple[BuildResult, dict[str, str]]:
+    """Reconstruct the original A07 manifest from settlement and prove its artifact identity."""
+    from money_machine.application.fixture_product import SPEC_BINDING
+
+    build, run = await _verify_settled_primary_build(
+        session, job=job, payload=payload, event_occurred_at=event_occurred_at
+    )
+    (manifest,) = build.artifacts
+    try:
+        members = _ManifestMembers.model_validate_json(
+            json.dumps(run.output.get("verified_manifest_members"))
+        )
+    except ValidationError as error:
+        raise BuildSettlementError("settled A07 build lacks verified manifest members") from error
+    if members.files.keys() != {
+        "build-checkpoint.json",
+        "fixture-notion.json",
+        SPEC_BINDING,
+        f"primary-run-times-{run.id}.json",
+    }:
+        raise BuildSettlementError("settled A07 build lacks verified manifest members")
+    raw = _manifest_bytes(job, build, spec, members)
+    if len(raw) != manifest.byte_size or sha256(raw).hexdigest() != manifest.sha256:
+        raise BuildSettlementError("settled A07 manifest members disagree with the artifact digest")
+    return build, {
+        "manifest": manifest.sha256,
+        "checkpoint": members.files["build-checkpoint.json"].sha256,
+        "snapshot": members.files["fixture-notion.json"].sha256,
+    }
+
+
+async def load_settled_primary_build_evidence(
+    session: AsyncSession,
+    *,
+    job: t.Job,
+    payload: dict[str, object],
+    spec: ProductSpec,
+    evidence_root: Path,
+    event_occurred_at: datetime | None = None,
+) -> tuple[BuildResult, bytes, bytes]:
+    """Return the settled build and the snapshot and checkpoint bytes its manifest verifies."""
+    build, run = await _verify_settled_primary_build(
+        session, job=job, payload=payload, event_occurred_at=event_occurred_at
+    )
+    (manifest,) = build.artifacts
+    ambiguous = await session.scalar(
+        select(
+            exists().where(
+                t.AgentRun.job_id == job.id,
+                t.AgentRun.id != run.id,
+                t.AgentRun.status == AgentRunStatus.SUCCESS,
+            )
+            | exists().where(t.NotionBuild.job_id == job.id, t.NotionBuild.id != build.result_id)
+            | exists().where(
+                t.Artifact.producing_job_id == job.id,
+                t.Artifact.logical_role == manifest.logical_role,
+                t.Artifact.id != manifest.artifact_id,
+            )
+        )
+    )
+    if ambiguous:
+        raise BuildSettlementError("settled build evidence is ambiguous")
+    if run.completed_at is None:
+        raise BuildSettlementError("settled build evidence requires a completed producing run")
+    evidence = _verify_manifest(
+        job,
+        build,
+        spec,
+        evidence_root,
+        run_started_at=run.started_at,
+        run_completed_at=run.completed_at,
+        qa_readback=True,
+    )
+    return build, evidence.snapshot, evidence.checkpoint

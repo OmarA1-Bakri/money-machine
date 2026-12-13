@@ -21,6 +21,7 @@ from money_machine.persistence.tables import Job
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.sql.elements import ColumnElement
 
 
 class LeaseAcquisitionError(Exception):
@@ -53,6 +54,7 @@ async def claim_ready_job(
     now: datetime,
     lease_duration: timedelta,
     limit: int = 1,
+    eligibility: ColumnElement[bool] | None = None,
 ) -> Job | None:
     """Claim exactly one ready job using FOR UPDATE SKIP LOCKED.
 
@@ -70,6 +72,7 @@ async def claim_ready_job(
         lease_duration: How long the lease is valid before expiry
         limit: Maximum jobs to consider (default 1, claims the oldest)
             Note: Currently always claims exactly one job. Multi-claim is deferred.
+        eligibility: Optional SQL predicate applied before choosing the oldest job.
 
     Returns:
         The claimed Job row with RUNNING status and lease fields set, or None
@@ -87,6 +90,8 @@ async def claim_ready_job(
         .limit(1)  # Always force 1 for now; multi-claim is future work
         .with_for_update(skip_locked=True)
     )
+    if eligibility is not None:
+        statement = statement.where(eligibility)
 
     result = await session.execute(statement)
     job = result.scalars().first()

@@ -15,11 +15,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from money_machine.agents.base import AgentNotCommissionedError
 from money_machine.agents.implementations.simulated_product_build import SimulatedProductBuildAgent
+from money_machine.agents.implementations.simulated_qa_agent import SimulatedProductQAAgent
 from money_machine.agents.registry import AgentRegistry
 from money_machine.agents.runtime import AgentRunner
 from money_machine.application.build_dispatch import BuildDispatchError, load_dispatched_build_spec
@@ -31,9 +32,11 @@ from money_machine.application.build_settlement import (
     verify_prior_build_rollbacks,
 )
 from money_machine.application.build_spec import BuildSpecError
+from money_machine.application.primary_qa_input import load_primary_qa_input
+from money_machine.application.primary_qa_settlement import lock_qa_lease, stage_primary_qa
 from money_machine.config.runtime import load_runtime_settings
 from money_machine.config.settings import AgentCommissioningState
-from money_machine.domain.enums import AgentRunStatus, JobStatus
+from money_machine.domain.enums import AgentRunStatus, AutonomyMode, JobStatus
 from money_machine.domain.errors import InvalidTransitionError
 from money_machine.domain.events import EventName
 from money_machine.domain.models.jobs import AgentResult, JobEnvelope
@@ -51,7 +54,7 @@ from money_machine.persistence.database import (
     create_engine,
     create_session_factory,
 )
-from money_machine.persistence.tables import AgentRun, Job, Product
+from money_machine.persistence.tables import AgentRun, Job, Product, QaResult
 from money_machine.persistence.unit_of_work import UnitOfWork, unit_of_work
 
 LOGGER: Final = logging.getLogger(__name__)
@@ -259,6 +262,10 @@ async def _execute_job_with_runner(
     if job.job_type == "ProductBuildJob":
         return await _execute_leased_build(
             runner, uow, job, worker_id, now, simulation_evidence_root
+        )
+    if job.job_type == "ProductQAJob":
+        return await _execute_leased_primary_qa(
+            runner, uow, job, worker_id, simulation_evidence_root
         )
 
     try:
@@ -533,6 +540,114 @@ async def _execute_leased_build(
         return None
 
 
+async def _execute_leased_primary_qa(
+    runner: AgentRunner,
+    uow: UnitOfWork,
+    job: Job,
+    worker_id: str,
+    evidence_root: Path | None,
+) -> AgentResult | None:
+    """Finish a read-only A09 execution and its local writes in one transaction."""
+    job_id, attempt = job.id, job.attempt
+    session = uow.session
+    try:
+        job = await lock_qa_lease(session, job_id=job_id, worker_id=worker_id, attempt=attempt)
+        try:
+            if evidence_root is None:
+                raise BuildSettlementError("simulation QA execution is disabled")
+            source = await load_primary_qa_input(session, job=job, evidence_root=evidence_root)
+        except BuildSettlementError as error:
+            claim = await lock_qa_lease(
+                session, job_id=job_id, worker_id=worker_id, attempt=attempt
+            )
+            expires_at = claim.lease_expires_at
+            await release_lease(
+                session,
+                job_id=job_id,
+                worker_id=worker_id,
+                final_status=JobStatus.BLOCKED,
+                now=datetime.now(UTC),
+            )
+            if expires_at is None or expires_at <= datetime.now(UTC):
+                raise BuildSettlementError("QA lease expired during refusal") from error
+            await uow.commit()
+            LOGGER.warning("Primary QA job %s refused: %s", job_id, error)
+            return None
+
+        existing_run = await session.scalar(
+            select(AgentRun.id)
+            .where(
+                AgentRun.job_id == job_id,
+                or_(AgentRun.job_attempt == attempt, AgentRun.status == "RUNNING"),
+            )
+            .limit(1)
+        )
+        existing_verdict = await session.scalar(
+            select(QaResult.id).where(QaResult.job_id == job_id).limit(1)
+        )
+        if existing_run is not None or existing_verdict is not None:
+            raise BuildSettlementError("primary QA already has a verdict or an existing attempt")
+
+        async def fence_terminal_run() -> None:
+            await lock_qa_lease(session, job_id=job_id, worker_id=worker_id, attempt=attempt)
+            # Serialize with product spec inserts and check the exact bytes again.
+            product = await session.get(Product, source.spec.product_id, with_for_update=True)
+            if (
+                product is None
+                or await load_primary_qa_input(session, job=job, evidence_root=evidence_root)
+                != source
+            ):
+                raise BuildSettlementError("primary QA source changed during execution")
+
+        result, receipt = await runner.execute(
+            session,
+            job=_job_envelope(job),
+            agent=SimulatedProductQAAgent(
+                spec=source.spec,
+                build=source.build,
+                snapshot=source.snapshot,
+                checkpoint=source.checkpoint,
+                allowed_mode=job.allowed_mode,
+            ),
+            production=False,
+            lease_owner=worker_id,
+            simulation_terminal_fence=fence_terminal_run,
+        )
+        expires_at = job.lease_expires_at
+        settled_at = datetime.now(UTC)
+        payload = await stage_primary_qa(
+            session, job=job, result=result, receipt=receipt, source=source, settled_at=settled_at
+        )
+        await lock_qa_lease(session, job_id=job_id, worker_id=worker_id, attempt=attempt)
+        final_status = {
+            AgentRunStatus.SUCCESS: JobStatus.SUCCEEDED,
+            AgentRunStatus.FAILURE: JobStatus.FAILED,
+            AgentRunStatus.BLOCKED: JobStatus.BLOCKED,
+        }[result.status]
+        await release_lease(
+            session, job_id=job_id, worker_id=worker_id, final_status=final_status, now=settled_at
+        )
+        if payload is not None:
+            (variant_id,) = await EventDispatcher(uow).dispatch(
+                event_name=EventName.BUILD_QA_PASSED,
+                aggregate_type="Job",
+                aggregate_id=job_id,
+                workflow_id=job.workflow_id,
+                job_id=job_id,
+                payload=payload,
+                occurred_at=settled_at,
+            )
+            LOGGER.debug("Staged variant job %s for primary QA %s", variant_id, job_id)
+        if expires_at is None or expires_at <= datetime.now(UTC):
+            raise BuildSettlementError("simulation QA lease expired during settlement")
+        await uow.commit()
+        return result
+    except Exception:
+        await uow.rollback()
+        LOGGER.exception("Simulation primary QA settlement refused for job %s", job_id)
+        return None
+
+
 async def _worker_loop() -> None:
     """Main worker loop: claim jobs, execute via AgentRunner, emit events, create successors.
 
@@ -576,6 +691,11 @@ async def _worker_loop() -> None:
                     worker_id=worker_id,
                     now=now,
                     lease_duration=LEASE_DURATION,
+                    # Keep promoted simulation handoffs ready until A08 has a handler.
+                    eligibility=or_(
+                        Job.job_type != "VariantBuildJob",
+                        Job.allowed_mode != AutonomyMode.SIMULATION,
+                    ),
                 )
 
                 if job is None:
@@ -592,7 +712,10 @@ async def _worker_loop() -> None:
                     job.max_attempts,
                 )
 
-                # Execute job with runner
+                if job.job_type == "ProductQAJob":
+                    # Keep the claim durable if the read-only settlement rolls back.
+                    await uow.commit()
+
                 await _execute_job_with_runner(
                     runner,
                     uow,

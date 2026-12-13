@@ -33,7 +33,7 @@ from money_machine.agents.registry import AgentRegistry
 from money_machine.agents.review_subagent import ReviewSubagentBounds, ReviewSubagentCoordinator
 from money_machine.agents.tool_registry import ToolRegistry
 from money_machine.config.settings import TelemetryConfig
-from money_machine.domain.enums import AgentRunStatus
+from money_machine.domain.enums import AgentRunStatus, AutonomyMode
 from money_machine.domain.events import TelemetryEventName
 from money_machine.domain.models.common import ContractError
 from money_machine.domain.models.jobs import AgentResult, JobEnvelope
@@ -131,15 +131,23 @@ class AgentRunner:
         supplies a lease fence and owns the terminal transaction. Other A07
         callers retain the runner's terminal commit. Caller-managed
         explicit/nested transactions are refused before executing or committing.
-        Other agents retain the existing caller-controlled transaction behavior.
+        Leased simulation A09 stages its start and terminal run in the same
+        caller-owned transaction. Other agents retain their transaction behavior.
         """
         logical_run_at = run_at or datetime.now(tz=UTC)
         definition = self.definition_for_job(job)
         durable_start = definition.agent_id == "A07"
+        leased_qa = (
+            not production
+            and definition.agent_id == "A09"
+            and job.job_type == "ProductQAJob"
+            and job.input.get("mode") == AutonomyMode.SIMULATION
+            and simulation_terminal_fence is not None
+        )
         if simulation_terminal_fence is not None and (
-            not durable_start or production or job.job_type != "ProductBuildJob"
+            not leased_qa and (not durable_start or production or job.job_type != "ProductBuildJob")
         ):
-            raise AgentRegistryError("terminal settlement fence requires an A07 simulation build")
+            raise AgentRegistryError("terminal settlement fence requires a simulation build or QA")
         commit_terminal_run = durable_start and simulation_terminal_fence is None
         transaction = session.sync_session.get_transaction()
         if durable_start and (
@@ -188,23 +196,26 @@ class AgentRunner:
             prompt_reference=prompt_version.prompt_reference,
             prompt_sha256=prompt_version.sha256,
             run_number=await observer.next_run_number(job.job_id),
-            model=_provider_model_name(self._provider),
+            model=None if leased_qa else _provider_model_name(self._provider),
             input_payload=dict(job.input),
         )
         observation_context.started_at = logical_run_at
-        if durable_start:
-            # A07 effects use separate ledger sessions. Their real run must be
-            # durable before execution, not inserted with a fictitious outcome.
-            if observer.uow.session is not session:
-                raise AgentRegistryError("A07 observer must use the owning job session")
-            assert lease_owner is not None
+        if durable_start or leased_qa:
+            if observer.uow.session is not session or not lease_owner:
+                raise AgentRegistryError(
+                    "leased execution requires the owning job session and lease"
+                )
             await observer.persist_started_run(
                 observation_context,
                 lease_owner=lease_owner,
                 registry_definition=definition,
                 production=production,
             )
-            await observer.uow.commit()
+            if durable_start:
+                # A07's separate ledger sessions must see the actual start.
+                await observer.uow.commit()
+            else:
+                logical_run_at = observation_context.started_at
         run_id = observation_context.run_id
         review_coordinator = ReviewSubagentCoordinator(
             job_id=job.job_id,
@@ -288,7 +299,7 @@ class AgentRunner:
             identity_error = "agent result must cite the run id assigned by AgentRunner"
         elif result.job_id != job.job_id:
             identity_error = "agent result job_id must match the job envelope"
-        elif durable_start and (
+        elif (durable_start or leased_qa) and (
             result.agent_id != definition.agent_id
             or result.agent_definition_version != definition.contract_version
             or result.prompt_reference != prompt_version.prompt_reference

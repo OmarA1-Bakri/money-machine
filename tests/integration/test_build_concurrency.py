@@ -79,10 +79,19 @@ async def test_simultaneous_build_completion_replays_leave_one_event_qa_and_depe
     original_verify = successor_factory_module.verify_settled_primary_build
 
     async def paused_verify(
-        session: AsyncSession, *, job: t.Job, payload: dict[str, object]
+        session: AsyncSession,
+        *,
+        job: t.Job,
+        payload: dict[str, object],
+        event_occurred_at: datetime | None = None,
     ) -> BuildResult:
         nonlocal paused_pid
-        build = await original_verify(session, job=job, payload=payload)
+        build = await original_verify(
+            session,
+            job=job,
+            payload=payload,
+            event_occurred_at=event_occurred_at,
+        )
         if paused_pid is None:
             paused_pid = await _backend_pid(session)
             paused.set()
