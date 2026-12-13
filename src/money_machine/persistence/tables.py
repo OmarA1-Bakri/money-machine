@@ -23,9 +23,10 @@ from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Final
+from typing import Any, Final, Literal, Self
 from uuid import UUID, uuid4
 
+from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import (
     JSON,
     BigInteger,
@@ -48,6 +49,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, declared_attr, mapped_column
 
+from money_machine.config.settings import AutonomyModeValue, CommissioningStateValue
 from money_machine.domain.enums import (
     AgentRunStatus,
     AutonomyMode,
@@ -61,6 +63,7 @@ from money_machine.domain.enums import (
     SideEffectClass,
 )
 from money_machine.domain.events import EventName
+from money_machine.domain.models._base import JsonObject, Sha256Hex
 
 NAMING_CONVENTION: Final = {
     "ix": "ix_%(table_name)s_%(column_0_N_name)s",
@@ -672,6 +675,32 @@ class PromptVersion(Identified):
     )
 
 
+class A07RunExecutionContext(BaseModel):
+    """Commissioning and job authority recorded with the A07 run start."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    version: Literal[1]
+    registry_commissioning_state: CommissioningStateValue
+    database_commissioning_state: CommissioningStateValue
+    registry_commissioning_evidence_sha256: Sha256Hex | None
+    database_commissioning_evidence_sha256: Sha256Hex | None
+    commissioning_agrees: bool
+    commissioning_checks_applied: bool
+    allowed_mode_ceiling: AutonomyModeValue
+
+    @model_validator(mode="after")
+    def validate_commissioning_agreement(self) -> Self:
+        agrees = (
+            self.registry_commissioning_state == self.database_commissioning_state
+            and self.registry_commissioning_evidence_sha256
+            == self.database_commissioning_evidence_sha256
+        )
+        if self.commissioning_agrees != agrees:
+            raise ValueError("commissioning agreement must match both states and evidence digests")
+        return self
+
+
 class AgentRun(Identified):
     """One agent execution, carrying the lineage chain the workbook requires (D-0025)."""
 
@@ -695,6 +724,7 @@ class AgentRun(Identified):
     run_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     job_attempt: Mapped[int | None] = mapped_column(Integer, nullable=True)
     lease_owner: Mapped[str | None] = text_column(nullable=True)
+    execution_context: Mapped[JsonObject | None] = mapped_column(JsonB, nullable=True)
     model: Mapped[str | None] = text_column(length=100, nullable=True)
     input_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     token_count: Mapped[int | None] = mapped_column(Integer, nullable=True)

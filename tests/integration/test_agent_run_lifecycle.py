@@ -1,16 +1,19 @@
 """Durable run lifecycle uses synthetic A07 jobs and isolated PostgreSQL only."""
 
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from money_machine.agents.prompt_store import PromptStore
 from money_machine.agents.registry import AgentRegistry
 from money_machine.config.settings import TelemetryConfig
 from money_machine.domain.enums import AgentRunStatus, JobStatus, RetryClass, SideEffectClass
+from money_machine.domain.models._base import JsonObject
 from money_machine.domain.models.common import ContractError, SuccessContract
 from money_machine.integrations.posthog.client import PostHogClient
 from money_machine.observability.agent_runs import AgentRunObserver
@@ -87,6 +90,7 @@ async def test_start_is_visible_before_terminal_result(
         assert run.completed_at is None and run.error is None and run.output == {}
         assert run.prompt_sha256 == context.prompt_sha256
         assert run.input_hash == context.input_hash
+        assert run.execution_context is None
         # Restart can finalize the same durable row, without inventing another run.
         terminal = await observer(read).finalize_run(
             context,
@@ -172,15 +176,29 @@ async def test_concurrent_starts_keep_one_unresolved_execution(session_factory):
 
 
 @pytest.mark.parametrize(
-    "outcome", ["success", "failure", "cancelled", "wrong_run", "wrong_agent", "wrong_prompt"]
+    "outcome,production,database_evidence",
+    [
+        ("success", False, ()),
+        ("success", True, ("fixture:accepted",)),
+        ("success", True, ("fixture:different",)),
+        ("success", False, ("fixture:accepted",)),
+        ("failure", False, ()),
+        ("cancelled", False, ()),
+        ("wrong_run", False, ()),
+        ("wrong_agent", False, ()),
+        ("wrong_prompt", False, ()),
+    ],
 )
 async def test_runner_commits_actual_a07_identity_before_execution(
-    session_factory, repository_root, outcome
+    session_factory, repository_root, outcome, production, database_evidence
 ):
     import asyncio
+    import json
+    from dataclasses import replace
 
     from money_machine.agents.base import AgentRegistryError, BaseAgent
     from money_machine.agents.runtime import AgentRunner
+    from money_machine.config.settings import AgentCommissioningState
     from money_machine.domain.models.jobs import AgentResult, JobEnvelope
     from money_machine.integrations.llm.fake_provider import FakeLLMProvider
     from money_machine.persistence.seed import seed
@@ -215,16 +233,81 @@ async def test_runner_commits_actual_a07_identity_before_execution(
             success_contract=SuccessContract(output_model="AgentResult"),
         )
         seen = []
+        registry = AgentRegistry.from_yaml(repository_root)
+        definition = registry.get("A07")
+        state = (
+            AgentCommissioningState.COMMISSIONED
+            if database_evidence
+            else definition.commissioning_state
+        )
+        registry_evidence = ("fixture:accepted",) if database_evidence else ()
+        registry_definition = replace(
+            definition, commissioning_state=state, commissioning_evidence=registry_evidence
+        )
+
+        class ProbeRunner(AgentRunner):
+            def definition_for_job(self, job):
+                return registry_definition
+
+        database_definition = await session.scalar(
+            select(AgentDefinition).where(AgentDefinition.agent_id == "A07")
+        )
+        assert database_definition is not None
+        await session.commit()
+        async with session_factory() as update:
+            updated_definition = await update.get(AgentDefinition, database_definition.id)
+            assert updated_definition is not None
+            updated_definition.commissioning_state = state.value
+            updated_definition.commissioning_evidence = list(database_evidence)
+            locked_job = await update.get(Job, envelope.job_id)
+            assert locked_job is not None
+            locked_job.allowed_mode = "draft"
+            await update.commit()
+
+        expected_execution_context = {
+            "version": 1,
+            "registry_commissioning_state": state.value,
+            "database_commissioning_state": state.value,
+            "registry_commissioning_evidence_sha256": sha256(
+                json.dumps(registry_evidence, separators=(",", ":")).encode()
+            ).hexdigest()
+            if registry_evidence
+            else None,
+            "database_commissioning_evidence_sha256": sha256(
+                json.dumps(database_evidence, separators=(",", ":")).encode()
+            ).hexdigest()
+            if database_evidence
+            else None,
+            "commissioning_agrees": registry_evidence == database_evidence,
+            "commissioning_checks_applied": production,
+            "allowed_mode_ceiling": "draft",
+        }
+        forged_context: JsonObject = {"version": 999, "allowed_mode_ceiling": "live"}
 
         class ProbeAgent(BaseAgent):
             async def execute(self, context):
+                nonlocal registry_definition
                 async with session_factory() as read:
                     row = await read.get(AgentRun, context.run_id)
+                    assert row is not None
+                    seen.append(row.id)
                     assert row.status == "RUNNING" and row.completed_at is None
                     assert row.job_id == context.job.job_id and row.agent_id == "A07"
+                    assert row.job_attempt == context.job.attempt
                     assert row.prompt_reference == context.prompt_reference
                     assert row.prompt_sha256 == context.prompt_sha256
-                    seen.append(row.id)
+                    assert row.execution_context == expected_execution_context
+                    if outcome == "success":
+                        current = await read.get(AgentDefinition, row.agent_definition_id)
+                        assert current is not None
+                        current.commissioning_state = "SUSPENDED"
+                        current.commissioning_evidence = []
+                        await read.commit()
+                        registry_definition = replace(
+                            registry_definition,
+                            commissioning_state=AgentCommissioningState.SUSPENDED,
+                            commissioning_evidence=(),
+                        )
                 if outcome == "failure":
                     raise RuntimeError("synthetic agent error")
                 if outcome == "cancelled":
@@ -237,12 +320,12 @@ async def test_runner_commits_actual_a07_identity_before_execution(
                     prompt_reference=context.prompt_reference,
                     prompt_sha256="b" * 64 if outcome == "wrong_prompt" else context.prompt_sha256,
                     status=AgentRunStatus.SUCCESS,
-                    output={"test": True},
+                    output={"execution_context": forged_context},
                 )
 
         active = observer(session)
-        runner = AgentRunner(
-            registry=AgentRegistry.from_yaml(repository_root),
+        runner = ProbeRunner(
+            registry=registry,
             prompt_store=PromptStore(repository_root),
             provider=FakeLLMProvider(),
             observer=active,
@@ -279,7 +362,7 @@ async def test_runner_commits_actual_a07_identity_before_execution(
                 session,
                 job=envelope,
                 agent=ProbeAgent(),
-                production=False,
+                production=production,
                 lease_owner="fixture-runner",
             )
             assert result.agent_run_id == receipt.run_id == seen[0]
@@ -287,12 +370,16 @@ async def test_runner_commits_actual_a07_identity_before_execution(
         assert len(seen) == 1
         async with session_factory() as read:
             row = await read.get(AgentRun, seen[0])
+            assert row is not None
             expected = (
                 "RUNNING"
                 if outcome == "cancelled"
                 else ("SUCCESS" if outcome == "success" else "FAILURE")
             )
             assert row.status == expected
+            assert row.execution_context == expected_execution_context
+            if outcome == "success":
+                assert row.output == {"execution_context": forged_context}
             assert (row.completed_at is None) == (outcome == "cancelled")
         if outcome != "cancelled":
             assert all(record["agent_run_id"] == str(seen[0]) for record in active.log_sink.records)
@@ -426,3 +513,279 @@ async def test_lifecycle_migration_preserves_terminal_history_and_refuses_unreso
         run = await session.get(AgentRun, context.run_id)
         assert (run.id, run.started_at, run.completed_at, run.prompt_sha256, run.output) == before
         assert run.status == "SUCCESS"
+        assert run.execution_context is None
+
+
+async def test_persisted_start_stamps_the_observed_utc_clock(session_factory):
+    """A caller-supplied context clock cannot backdate the durable start."""
+    async with session_factory() as session:
+        _, active, context = await setup_run(session)
+        context.started_at = datetime.now(UTC) - timedelta(days=3)
+        before = datetime.now(UTC)
+        run = await active.persist_started_run(context, lease_owner="fixture-worker")
+        after = datetime.now(UTC)
+        assert before <= run.started_at <= after
+        assert context.started_at == run.started_at
+        await session.commit()
+
+
+@pytest.mark.parametrize("offset", [timedelta(days=-2), timedelta(days=2)])
+async def test_runner_keeps_logical_run_at_and_stamps_the_observed_start(
+    session_factory, repository_root, offset
+):
+    """Logical run_at reaches the agent; the durable start and completion are real."""
+    from money_machine.agents.base import BaseAgent
+    from money_machine.agents.runtime import AgentRunner
+    from money_machine.domain.models.jobs import AgentResult, JobEnvelope
+    from money_machine.integrations.llm.fake_provider import FakeLLMProvider
+    from money_machine.persistence.seed import seed
+
+    logical_run_at = datetime.now(UTC) + offset
+    seen = []
+    async with session_factory() as session:
+        await seed(session, repository_root=repository_root)
+        shop = await make_shop(session)
+        workflow = await make_workflow(session, shop)
+        job = await make_job(
+            session, workflow, status="RUNNING", idempotency_key=f"observed:{uuid4()}"
+        )
+        job.owner_agent_id, job.job_type = "A07", "BuildRepairJob"
+        job.lease_owner = "fixture-runner"
+        job.lease_expires_at = datetime.now(UTC) + timedelta(minutes=5)
+        await session.flush()
+        envelope = JobEnvelope(
+            job_id=job.id,
+            workflow_id=workflow.id,
+            object_id=job.object_id,
+            job_type=job.job_type,
+            object_type=job.object_type,
+            owner_agent_id="A07",
+            status=JobStatus.RUNNING,
+            input=job.input,
+            scheduled_at=job.scheduled_at,
+            attempt=job.attempt,
+            max_attempts=job.max_attempts,
+            idempotency_key=job.idempotency_key,
+            side_effect_class=SideEffectClass(job.side_effect_class),
+            retry_class=RetryClass(job.retry_class),
+            success_contract=SuccessContract(output_model="AgentResult"),
+        )
+
+        class ClockProbe(BaseAgent):
+            async def execute(self, context):
+                seen.append(context.run_at)
+                return AgentResult(
+                    job_id=context.job.job_id,
+                    agent_run_id=context.run_id,
+                    agent_id="A07",
+                    agent_definition_version=context.definition.contract_version,
+                    prompt_reference=context.prompt_reference,
+                    prompt_sha256=context.prompt_sha256,
+                    status=AgentRunStatus.SUCCESS,
+                    output={"logical_run_at": context.run_at.isoformat()},
+                )
+
+        active = observer(session)
+        runner = AgentRunner(
+            registry=AgentRegistry.from_yaml(repository_root),
+            prompt_store=PromptStore(repository_root),
+            provider=FakeLLMProvider(),
+            observer=active,
+        )
+        result, receipt = await runner.execute(
+            session,
+            job=envelope,
+            agent=ClockProbe(),
+            production=False,
+            run_at=logical_run_at,
+            lease_owner="fixture-runner",
+        )
+        assert result.status is AgentRunStatus.SUCCESS
+        async with session_factory() as read:
+            row = await read.get(AgentRun, result.agent_run_id)
+            assert row is not None
+            assert row.started_at != logical_run_at
+            if offset < timedelta(0):
+                assert logical_run_at < row.started_at
+            else:
+                assert logical_run_at > row.completed_at
+            assert row.completed_at >= row.started_at
+            assert row.completed_at - row.started_at < timedelta(seconds=60)
+            assert receipt.started_at == row.started_at
+            assert receipt.completed_at == row.completed_at
+        await session.rollback()
+    assert seen == [logical_run_at]
+
+
+async def test_started_run_derives_the_commissioning_gate_it_executes(
+    session_factory, repository_root
+):
+    from dataclasses import replace
+
+    from money_machine.agents.base import AgentNotCommissionedError
+    from money_machine.config.settings import AgentCommissioningState
+
+    registry_definition = AgentRegistry.from_yaml(repository_root).get("A07")
+
+    async with session_factory() as session:
+        _, active, context = await setup_run(session)
+        # The retired caller attestation cannot be supplied at all.
+        with pytest.raises(TypeError, match="commissioning_checks_applied"):
+            await active.persist_started_run(
+                context,
+                lease_owner="fixture-worker",
+                commissioning_checks_applied=True,
+            )
+        await session.rollback()
+
+    async with session_factory() as session:
+        _, active, context = await setup_run(session)
+        # Requesting production makes the persisted gate itself run and fail closed.
+        with pytest.raises(AgentNotCommissionedError, match="production execution requires"):
+            await active.persist_started_run(
+                context,
+                lease_owner="fixture-worker",
+                registry_definition=registry_definition,
+                production=True,
+            )
+        await session.rollback()
+        assert list(await session.scalars(select(AgentRun))) == []
+
+    commissioned = replace(
+        registry_definition,
+        commissioning_state=AgentCommissioningState.COMMISSIONED,
+        commissioning_evidence=("fixture:accepted",),
+    )
+    async with session_factory() as session:
+        _, active, context = await setup_run(session)
+        run = await active.persist_started_run(
+            context,
+            lease_owner="fixture-worker",
+            registry_definition=commissioned,
+            production=True,
+        )
+        assert run.execution_context is not None
+        assert run.execution_context["commissioning_checks_applied"] is True
+        await session.commit()
+
+
+async def test_start_evidence_and_identity_are_write_once_across_sessions(
+    session_factory, repository_root
+):
+    registry_definition = AgentRegistry.from_yaml(repository_root).get("A07")
+    async with session_factory() as session:
+        _, active, context = await setup_run(session)
+        run = await active.persist_started_run(
+            context, lease_owner="fixture-worker", registry_definition=registry_definition
+        )
+        await session.commit()
+        run_id = run.id
+        started_at = run.started_at
+        execution_context = run.execution_context
+    assert execution_context is not None
+
+    async with session_factory() as other:
+        refused = (
+            {"execution_context": {**execution_context, "allowed_mode_ceiling": "live"}},
+            {"execution_context": None},
+            {"started_at": started_at - timedelta(seconds=1)},
+            {"lease_owner": "second-session"},
+        )
+        for values in refused:
+            with pytest.raises(IntegrityError, match="write-once"):
+                await other.execute(update(AgentRun).where(AgentRun.id == run_id).values(**values))
+            await other.rollback()
+
+        terminal_at = started_at + timedelta(seconds=1)
+        result = await other.execute(
+            update(AgentRun)
+            .where(AgentRun.id == run_id)
+            .values(status="SUCCESS", output={"terminal": True}, completed_at=terminal_at)
+        )
+        assert result.rowcount == 1
+        await other.commit()
+
+    async with session_factory() as verify:
+        row = await verify.get(AgentRun, run_id)
+        assert row is not None
+        assert row.status == "SUCCESS" and row.completed_at == terminal_at
+        assert row.started_at == started_at
+        assert row.lease_owner == "fixture-worker"
+        assert row.execution_context == execution_context
+
+
+async def test_historical_null_start_context_cannot_be_retrofitted(session_factory):
+    async with session_factory() as session:
+        _, active, context = await setup_run(session)
+        await active.persist_started_run(context, lease_owner="fixture-worker")
+        await session.commit()
+        run_id = context.run_id
+    async with session_factory() as other:
+        row = await other.get(AgentRun, run_id)
+        assert row is not None and row.execution_context is None
+        with pytest.raises(IntegrityError, match="write-once"):
+            await other.execute(
+                update(AgentRun)
+                .where(AgentRun.id == run_id)
+                .values(
+                    execution_context={
+                        "version": 1,
+                        "registry_commissioning_state": "COMMISSIONED",
+                        "database_commissioning_state": "COMMISSIONED",
+                        "registry_commissioning_evidence_sha256": "a" * 64,
+                        "database_commissioning_evidence_sha256": "a" * 64,
+                        "commissioning_agrees": True,
+                        "commissioning_checks_applied": True,
+                        "allowed_mode_ceiling": "live",
+                    }
+                )
+            )
+        await other.rollback()
+    async with session_factory() as verify:
+        kept = await verify.get(AgentRun, run_id)
+        assert kept is not None and kept.execution_context is None
+
+
+async def test_destructive_downgrade_refuses_stamped_start_evidence(
+    session_factory, migrated_url, repository_root
+):
+    import asyncio
+
+    from tests.integration.alembic_support import downgrade
+
+    registry_definition = AgentRegistry.from_yaml(repository_root).get("A07")
+    async with session_factory() as session:
+        _, active, context = await setup_run(session)
+        await active.persist_started_run(
+            context, lease_owner="fixture-worker", registry_definition=registry_definition
+        )
+        await session.commit()
+    async with session_factory() as session:
+        await observer(session).finalize_run(
+            context, status=AgentRunStatus.SUCCESS, output={"test": True}
+        )
+        await session.commit()
+    with pytest.raises(RuntimeError, match="retain start evidence"):
+        await asyncio.to_thread(downgrade, migrated_url, repository_root, "c3d4e5f6a7b8")
+    async with session_factory() as session:
+        row = await session.get(AgentRun, context.run_id)
+        assert row is not None and row.execution_context is not None
+        assert row.status == "SUCCESS"
+
+
+async def test_start_evidence_trigger_and_function_are_live(engine):
+    async with engine.connect() as connection:
+        trigger = await connection.scalar(
+            text(
+                "SELECT count(*) FROM pg_trigger"
+                " WHERE tgname = 'agent_runs_start_is_write_once' AND NOT tgisinternal"
+            )
+        )
+        function = await connection.scalar(
+            text(
+                "SELECT count(*) FROM pg_proc"
+                " WHERE proname = 'money_machine_protect_agent_run_start'"
+            )
+        )
+    assert trigger == 1
+    assert function == 1

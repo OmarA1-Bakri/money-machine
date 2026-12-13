@@ -23,14 +23,20 @@ from money_machine.agents.contracts.merchandising import (
 from money_machine.agents.implementations.merchandising import configured_listing_rules
 from money_machine.agents.implementations.notion_aesthetics import (
     build_aesthetics_and_content_completion,
+    parse_aesthetics_checkpoint,
 )
 from money_machine.agents.implementations.notion_dashboard import build_dashboard_and_navigation
 from money_machine.agents.implementations.notion_fact_ledger import run_fact_ledger
 from money_machine.agents.implementations.notion_hubs import build_identity_specific_hubs
 from money_machine.agents.implementations.notion_notifications import build_notification_dashboard
 from money_machine.agents.implementations.notion_product_builder import (
+    BUILD_PHASES,
+    ProductBuildCheckpoint,
     build_top_level_page_and_design_shell,
+    require_same_spec,
+    require_spec,
 )
+from money_machine.agents.implementations.notion_progress import load_payload
 from money_machine.agents.implementations.notion_qa import run_product_qa
 from money_machine.agents.implementations.notion_shared_databases import build_shared_databases
 from money_machine.agents.implementations.notion_variants import build_variants
@@ -39,6 +45,7 @@ from money_machine.config.loader import load_yaml_model
 from money_machine.config.settings import ProductRulesConfig
 from money_machine.domain.models.product_spec import ProductSpec as BuildSpec
 from money_machine.domain.models.products import ProductSpec
+from money_machine.integrations.notion.fixture_adapter import FixtureNotionAdapter
 from money_machine.persistence.tables import Job
 from money_machine.persistence.unit_of_work import UnitOfWork
 
@@ -75,6 +82,39 @@ def merchandising_spec(spec: BuildSpec) -> ProductSpec:
     )
 
 
+async def build_primary_fixture(
+    spec: BuildSpec,
+    directory: Path,
+    when: datetime,
+) -> tuple[FixtureNotionAdapter, ProductBuildCheckpoint]:
+    """Run or resume the six primary phases against a durable simulation probe."""
+    require_spec(spec)
+    checkpoint = directory / "build-checkpoint.json"
+    saved = load_payload(checkpoint, allow_unrecoverable=True).payload
+    completed = saved["checkpoint_names"] if saved is not None else []
+    probe = durable_probe(directory / "fixture-notion.json")
+    stages = (
+        build_top_level_page_and_design_shell,
+        build_shared_databases,
+        build_dashboard_and_navigation,
+        build_identity_specific_hubs,
+        build_notification_dashboard,
+        build_aesthetics_and_content_completion,
+    )
+    for name, stage in zip(BUILD_PHASES, stages, strict=True):
+        if not isinstance(completed, list) or name not in completed:
+            built = await stage(spec, probe, checkpoint, recorded_at=when)
+            # Some phases update fixture objects directly after their last adapter call.
+            # A read through the durable adapter snapshots those changes before the next phase.
+            await probe.inspect_page(built.page_id)
+
+    built = parse_aesthetics_checkpoint(load_payload(checkpoint).payload or {})
+    require_same_spec(built, spec)
+    if len(built.database_ids) != 6 or len(built.identity_hubs) != len(spec.hubs):
+        raise ValueError("base structure failed: shared databases or hubs")
+    return probe, built
+
+
 async def build_product(
     spec: BuildSpec,
     directory: Path,
@@ -82,32 +122,10 @@ async def build_product(
     *,
     uow: UnitOfWork | None = None,
     build_job: Job | None = None,
-):
+) -> tuple[FixtureNotionAdapter, ProductBuildCheckpoint]:
     """Run all existing builder phases, structural gate, variants, QA and ledger."""
-    probe = durable_probe(directory / "fixture-notion.json")
+    probe, _ = await build_primary_fixture(spec, directory, when)
     checkpoint = directory / "build-checkpoint.json"
-    for stage in (
-        build_top_level_page_and_design_shell,
-        build_shared_databases,
-        build_dashboard_and_navigation,
-        build_identity_specific_hubs,
-        build_notification_dashboard,
-        build_aesthetics_and_content_completion,
-    ):
-        if checkpoint.exists():
-            import json
-
-            saved = json.loads(checkpoint.read_text())
-            names = saved.get("checkpoint_names", [])
-            # The existing checkpoint names are authoritative, not this receipt.
-            if stage.__name__.removeprefix("build_") in names:
-                continue
-        built = await stage(spec, probe, checkpoint, recorded_at=when)
-    from money_machine.agents.implementations.notion_variants import load_variant_checkpoint
-
-    built, _ = load_variant_checkpoint(checkpoint)
-    if len(built.database_ids) != 6 or len(built.identity_hubs) != len(spec.hubs):
-        raise ValueError("base structure failed: shared databases or hubs")
     built = await build_variants(spec, probe, checkpoint, recorded_at=when)
     if uow is not None and build_job is not None:
         from money_machine.application.fixture_qa_jobs import run_fixture_qa_jobs

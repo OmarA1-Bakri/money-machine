@@ -203,7 +203,11 @@ async def test_append_only_tables_refuse_updates_and_deletes(engine: AsyncEngine
             .all()
         )
 
-    assert set(triggers) == {"events_are_append_only", "receipts_are_append_only"}
+    assert set(triggers) == {
+        "agent_runs_start_is_write_once",
+        "events_are_append_only",
+        "receipts_are_append_only",
+    }
 
 
 async def test_downgrade_removes_the_append_only_triggers(

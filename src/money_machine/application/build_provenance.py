@@ -7,6 +7,7 @@ from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
+from pydantic import ValidationError
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +15,7 @@ from money_machine.config.settings import AgentCommissioningState
 from money_machine.domain.enums import AgentRunStatus, AutonomyMode, JobStatus, SideEffectClass
 from money_machine.domain.services.publication_attribution import ListingVersionIdentity
 from money_machine.persistence import tables as t
+from money_machine.persistence.tables import A07RunExecutionContext
 
 
 class BuildProvenanceReason(StrEnum):
@@ -36,12 +38,27 @@ class BuildProvenanceReason(StrEnum):
     DELIVERY_MISMATCH = "DELIVERY_MISMATCH"
     NON_LIVE_JOB = "NON_LIVE_JOB"
     COMMISSIONING_EVIDENCE_MISSING = "COMMISSIONING_EVIDENCE_MISSING"
+    COMMISSIONING_EVIDENCE_MISMATCH = "COMMISSIONING_EVIDENCE_MISMATCH"
+    COMMISSIONING_CHECKS_BYPASSED = "COMMISSIONING_CHECKS_BYPASSED"
+    START_EVIDENCE_MISSING = "START_EVIDENCE_MISSING"
+    START_EVIDENCE_INVALID = "START_EVIDENCE_INVALID"
     EXECUTION_UNATTESTED = "EXECUTION_UNATTESTED"
 
 
 @dataclass(frozen=True, slots=True)
 class PersistedBuildLineage:
-    """Resolved database identities, job mode ceiling and current commissioning state."""
+    """Resolved database identities, current configuration and durable start evidence.
+
+    ``allowed_mode`` and ``commissioning_state`` are the *current* job ceiling and
+    database definition state. They are displayed separately and never decide
+    authority, because both can change after a run started.
+
+    ``start_evidence`` is the A07 execution context persisted with the run before it
+    executed. ``historical_commissioning_state`` and ``historical_allowed_mode`` are
+    read from that immutable context. They are ``None`` when the context is absent or
+    unusable: unknown is not evidence of commissioning, and the current configuration
+    must not fill the gap.
+    """
 
     identity: ListingVersionIdentity
     job_id: UUID
@@ -52,6 +69,9 @@ class PersistedBuildLineage:
     version_created_at: datetime
     allowed_mode: AutonomyMode
     commissioning_state: AgentCommissioningState
+    start_evidence: A07RunExecutionContext | None
+    historical_commissioning_state: AgentCommissioningState | None
+    historical_allowed_mode: AutonomyMode | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,9 +90,14 @@ async def inspect_build_provenance(
     Read persisted columns with autoflush disabled. The package digest is matched to
     the immutable listing row. The build, its run, the QA-covered delivery producer and
     each delivery artifact must all be complete by the saved QA verdict. Delivery
-    membership comes from the listing and QA relations. The schema stores job permission
-    and current commissioning references, but lacks an attestation of the run's actual
-    mode or commissioning at execution.
+    membership comes from the listing and QA relations.
+
+    Authority is decided only by ``agent_runs.execution_context``, the A07 start
+    context written before the run executed. The current job ceiling and current agent
+    definition state are returned for display but cannot upgrade or erase the recorded
+    start evidence. Even a fully commissioned, gated, live-ceiling start context is
+    only ``EXECUTION_UNATTESTED``: no durable evidence of the run's actual effects
+    exists, so it cannot establish that live execution happened.
     """
     version, listing, qa, build, job = (
         t.ListingVersion,
@@ -166,9 +191,9 @@ async def inspect_build_provenance(
                 run.id,
                 run.output,
                 run.model,
+                run.execution_context,
                 definition.id.label("definition_id"),
                 definition.commissioning_state,
-                definition.commissioning_evidence,
                 and_(
                     run.agent_id == "A07",
                     run.job_attempt == row.attempt,
@@ -212,15 +237,7 @@ async def inspect_build_provenance(
 
     mode = AutonomyMode(row.allowed_mode)
     commissioning_state = AgentCommissioningState(agent.commissioning_state)
-    if mode != AutonomyMode.LIVE:
-        reason = BuildProvenanceReason.NON_LIVE_JOB
-    elif (
-        commissioning_state != AgentCommissioningState.COMMISSIONED
-        or not agent.commissioning_evidence
-    ):
-        reason = BuildProvenanceReason.COMMISSIONING_EVIDENCE_MISSING
-    else:
-        reason = BuildProvenanceReason.EXECUTION_UNATTESTED
+    reason, start_evidence = _authority_boundary(agent.execution_context)
     return BuildProvenanceInspection(
         reason,
         PersistedBuildLineage(
@@ -233,8 +250,69 @@ async def inspect_build_provenance(
             version_created_at=row.version_created_at,
             allowed_mode=mode,
             commissioning_state=commissioning_state,
+            start_evidence=start_evidence,
+            historical_commissioning_state=_historical_state(start_evidence),
+            historical_allowed_mode=(
+                start_evidence.allowed_mode_ceiling if start_evidence is not None else None
+            ),
         ),
     )
+
+
+def _authority_boundary(
+    raw_context: object,
+) -> tuple[BuildProvenanceReason, A07RunExecutionContext | None]:
+    """Classify the durable A07 start context without consulting current configuration.
+
+    A NULL context is unknown, never retrospectively commissioned. Malformed or forged
+    JSON is refused. A valid context must have been captured under a live ceiling with
+    the commissioning gate applied, both recorded commissioning states equal and
+    COMMISSIONED, and both evidence digests present and equal before it can support a
+    determination. Even then the result is ``EXECUTION_UNATTESTED``: start evidence is
+    an authorization record, not proof that live effects occurred.
+    """
+    if raw_context is None:
+        return BuildProvenanceReason.START_EVIDENCE_MISSING, None
+    try:
+        context = A07RunExecutionContext.model_validate(raw_context)
+    except ValidationError:
+        return BuildProvenanceReason.START_EVIDENCE_INVALID, None
+    if context.allowed_mode_ceiling != AutonomyMode.LIVE:
+        return BuildProvenanceReason.NON_LIVE_JOB, context
+    if not context.commissioning_checks_applied:
+        return BuildProvenanceReason.COMMISSIONING_CHECKS_BYPASSED, context
+    if (
+        not context.commissioning_agrees
+        or context.registry_commissioning_state != context.database_commissioning_state
+    ):
+        return BuildProvenanceReason.COMMISSIONING_EVIDENCE_MISMATCH, context
+    if (
+        context.registry_commissioning_state != AgentCommissioningState.COMMISSIONED
+        or context.database_commissioning_state != AgentCommissioningState.COMMISSIONED
+    ):
+        return BuildProvenanceReason.COMMISSIONING_EVIDENCE_MISSING, context
+    if (
+        context.registry_commissioning_evidence_sha256 is None
+        or context.database_commissioning_evidence_sha256 is None
+    ):
+        return BuildProvenanceReason.COMMISSIONING_EVIDENCE_MISSING, context
+    if (
+        context.registry_commissioning_evidence_sha256
+        != context.database_commissioning_evidence_sha256
+    ):
+        return BuildProvenanceReason.COMMISSIONING_EVIDENCE_MISMATCH, context
+    return BuildProvenanceReason.EXECUTION_UNATTESTED, context
+
+
+def _historical_state(
+    context: A07RunExecutionContext | None,
+) -> AgentCommissioningState | None:
+    """The recorded start state, or ``None`` when start evidence is absent or disagrees."""
+    if context is None or (
+        context.registry_commissioning_state != context.database_commissioning_state
+    ):
+        return None
+    return context.registry_commissioning_state
 
 
 def _excluded_execution(kind: object, model: str | None) -> BuildProvenanceReason | None:

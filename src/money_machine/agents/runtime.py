@@ -129,7 +129,7 @@ class AgentRunner:
         explicit/nested transactions are refused before executing or committing.
         Other agents retain the existing caller-controlled transaction behavior.
         """
-        started_at = run_at or datetime.now(tz=UTC)
+        logical_run_at = run_at or datetime.now(tz=UTC)
         definition = self.definition_for_job(job)
         durable_start = definition.agent_id == "A07"
         transaction = session.sync_session.get_transaction()
@@ -182,14 +182,19 @@ class AgentRunner:
             model=_provider_model_name(self._provider),
             input_payload=dict(job.input),
         )
-        observation_context.started_at = started_at
+        observation_context.started_at = logical_run_at
         if durable_start:
             # A07 effects use separate ledger sessions. Their real run must be
             # durable before execution, not inserted with a fictitious outcome.
             if observer.uow.session is not session:
                 raise AgentRegistryError("A07 observer must use the owning job session")
             assert lease_owner is not None
-            await observer.persist_started_run(observation_context, lease_owner=lease_owner)
+            await observer.persist_started_run(
+                observation_context,
+                lease_owner=lease_owner,
+                registry_definition=definition,
+                production=production,
+            )
             await observer.uow.commit()
         run_id = observation_context.run_id
         review_coordinator = ReviewSubagentCoordinator(
@@ -210,7 +215,7 @@ class AgentRunner:
             prompt_sha256=prompt_version.sha256,
             prompt_version=prompt_version.version,
             provider=self._provider,
-            run_at=started_at,
+            run_at=logical_run_at,
             lease_owner=lease_owner,
             tool_registry=self._tool_registry,
             review_coordinator=review_coordinator,
@@ -229,8 +234,8 @@ class AgentRunner:
             raise
         except Exception as error:
             completed_at = datetime.now(tz=UTC)
-            if completed_at < started_at:
-                completed_at = started_at
+            if completed_at < observation_context.started_at:
+                completed_at = observation_context.started_at
             contract_error = ContractError(
                 code="AGENT_EXECUTION_FAILED",
                 message=str(error),
@@ -291,8 +296,8 @@ class AgentRunner:
             raise AgentRegistryError(identity_error)
 
         completed_at = datetime.now(tz=UTC)
-        if completed_at < started_at:
-            completed_at = started_at
+        if completed_at < observation_context.started_at:
+            completed_at = observation_context.started_at
         run = await observer.finalize_run(
             observation_context,
             status=result.status,
