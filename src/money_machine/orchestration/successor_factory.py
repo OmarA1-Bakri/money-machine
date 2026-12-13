@@ -11,16 +11,34 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
+from re import fullmatch
 from typing import TYPE_CHECKING
-from uuid import UUID
+from uuid import UUID, uuid5
 
-from money_machine.domain.enums import DecisionType, ProductLifecycleState
+from sqlalchemy import or_, select
+
+from money_machine.application.build_dispatch import (
+    BuildDispatchError,
+    build_input,
+    dedupe_pass_key,
+    load_dispatched_build_spec,
+    require_matching_event,
+    strict_json_equal,
+    verify_dedupe_pass,
+)
+from money_machine.application.build_settlement import (
+    BuildSettlementError,
+    verify_settled_primary_build,
+)
+from money_machine.domain.enums import AutonomyMode, DecisionType, ProductLifecycleState
 from money_machine.domain.events import EventName
 from money_machine.domain.models.portfolio import PortfolioDecision
 from money_machine.orchestration.transition_guard import require_successor_spawn
 
 if TYPE_CHECKING:
-    from money_machine.config.settings import WorkflowsConfig
+    from money_machine.config.settings import WorkflowJobDefinition, WorkflowsConfig
+    from money_machine.domain.models.product_spec import ProductSpec
+    from money_machine.persistence.tables import Job
     from money_machine.persistence.unit_of_work import UnitOfWork
 
 
@@ -64,11 +82,455 @@ def load_event_successor_map() -> dict[str, list[str]]:
     return event_map
 
 
+def _job_definition(job_type: str) -> WorkflowJobDefinition:
+    _, config = load_workflows_config()
+    for workflow in config.workflows:
+        for job in workflow.jobs:
+            if job.job_type == job_type:
+                return job
+    raise ValueError(f"Job type '{job_type}' not found in workflow configuration")
+
+
 class SuccessorFactory:
     """Create successor jobs in response to workflow events."""
 
     def __init__(self, uow: UnitOfWork) -> None:
         self.uow = uow
+
+    async def dispatch_dedupe_pass(
+        self,
+        *,
+        workflow_id: UUID | None,
+        parent_job_id: UUID | None,
+        aggregate_id: UUID,
+        aggregate_type: str,
+        payload: dict[str, object],
+        occurred_at: datetime,
+    ) -> tuple[UUID, ...]:
+        """Validate and record an A06 completion and its build in the caller's transaction."""
+        from money_machine.persistence.tables import Job, JobDependency
+
+        if (
+            workflow_id is None
+            or parent_job_id is None
+            or aggregate_type != "Job"
+            or aggregate_id != parent_job_id
+        ):
+            raise BuildDispatchError("dedupe event requires its A06 job aggregate and workflow")
+        build_type = "ProductBuildJob"
+        mode = AutonomyMode.SIMULATION.value
+        output_contract = "BuildResult"
+        definition = _job_definition(build_type)
+        if (
+            load_event_successor_map().get(EventName.DEDUPE_PASSED) != [build_type]
+            or definition.owner_agent_id != "A07"
+            or mode not in definition.allowed_modes
+            or output_contract not in definition.output_contracts
+        ):
+            raise BuildDispatchError("workflow configuration does not admit the simulation build")
+
+        session = self.uow.session
+        spec, result_id = await verify_dedupe_pass(
+            session,
+            workflow_id=workflow_id,
+            parent_job_id=parent_job_id,
+            payload=payload,
+            lock=True,
+        )
+        key = dedupe_pass_key(workflow_id, parent_job_id)
+        event = await self.uow.events.by_dedupe_key(key)
+        if event is not None:
+            require_matching_event(
+                event, workflow_id=workflow_id, parent_job_id=parent_job_id, key=key
+            )
+            if not strict_json_equal(event.payload, payload):
+                raise BuildDispatchError("dedupe replay conflicts with the persisted event payload")
+
+        # One build per spec version. Detect legacy rows for this parent as well.
+        job_id = self._derive_job_id(workflow_id, spec.spec_id, build_type)
+        idempotency_key = f"{build_type}:{workflow_id}:{spec.spec_id}"
+        job_input = build_input(spec, parent_job_id=parent_job_id, result_id=result_id)
+        existing = (
+            await session.scalars(
+                select(Job)
+                .where(
+                    or_(
+                        Job.id == job_id,
+                        Job.idempotency_key == idempotency_key,
+                        (Job.job_type == build_type)
+                        & (Job.workflow_id == workflow_id)
+                        & or_(
+                            Job.input["parent_job_id"].astext == str(parent_job_id),
+                            Job.input["spec_id"].astext == str(spec.spec_id),
+                        ),
+                    )
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        if existing:
+            if (
+                len(existing) != 1
+                or event is None
+                or existing[0].id != job_id
+                or existing[0].idempotency_key != idempotency_key
+                or not strict_json_equal(existing[0].input, job_input)
+            ):
+                raise BuildDispatchError("dedupe delivery conflicts with an existing build job")
+            await load_dispatched_build_spec(session, existing[0])
+            return ()
+
+        if event is not None:
+            occurred_at = event.occurred_at
+        async with session.begin_nested():
+            if event is None:
+                await self.uow.events.append(
+                    event_name=EventName.DEDUPE_PASSED,
+                    aggregate_type=aggregate_type,
+                    aggregate_id=aggregate_id,
+                    workflow_id=workflow_id,
+                    job_id=parent_job_id,
+                    payload=payload,
+                    dedupe_key=key,
+                    occurred_at=occurred_at,
+                )
+            session.add(
+                Job(
+                    id=job_id,
+                    workflow_id=workflow_id,
+                    job_type=build_type,
+                    object_type="products",
+                    object_id=spec.product_id,
+                    owner_agent_id=definition.owner_agent_id,
+                    status="PENDING",
+                    input=job_input,
+                    success_contract={"output_model": output_contract},
+                    scheduled_at=occurred_at,
+                    idempotency_key=idempotency_key,
+                    side_effect_class=definition.side_effect_class,
+                    retry_class=definition.retry_class,
+                    allowed_mode=mode,
+                )
+            )
+            await session.flush()
+            session.add(
+                JobDependency(
+                    job_id=job_id, depends_on_job_id=parent_job_id, satisfied_at=occurred_at
+                )
+            )
+            await session.flush()
+        return (job_id,)
+
+    async def dispatch_build_completion(
+        self,
+        *,
+        workflow_id: UUID | None,
+        parent_job_id: UUID | None,
+        aggregate_id: UUID,
+        aggregate_type: str,
+        payload: dict[str, object],
+        occurred_at: datetime,
+    ) -> tuple[UUID, ...]:
+        """Dispatch a validated, run-linked simulation build to exactly one QA job."""
+        from money_machine.persistence.tables import Job, JobDependency
+
+        if (
+            workflow_id is None
+            or parent_job_id is None
+            or aggregate_type != "Job"
+            or aggregate_id != parent_job_id
+        ):
+            raise BuildSettlementError("BUILD_COMPLETED requires its build job aggregate")
+        qa_type = "ProductQAJob"
+        mode = AutonomyMode.SIMULATION.value
+        output_contract = "ProductQAResult"
+        definition = _job_definition(qa_type)
+        if (
+            load_event_successor_map().get(EventName.BUILD_COMPLETED) != [qa_type]
+            or definition.owner_agent_id != "A09"
+            or mode not in definition.allowed_modes
+            or output_contract not in definition.output_contracts
+        ):
+            raise BuildSettlementError("workflow configuration does not admit simulation QA")
+
+        session = self.uow.session
+        parent = await session.get(Job, parent_job_id, populate_existing=True, with_for_update=True)
+        if parent is None or parent.workflow_id != workflow_id:
+            raise BuildSettlementError("BUILD_COMPLETED requires the build job in its workflow")
+        build = await verify_settled_primary_build(session, job=parent, payload=payload)
+        (manifest,) = build.artifacts
+        key = f"{EventName.BUILD_COMPLETED}:{parent.id}:{workflow_id}:{parent.id}"
+        event = await self.uow.events.by_dedupe_key(key)
+        job_input = {"parent_job_id": str(parent.id), **payload}
+        qa_id = self._derive_successor_job_id(
+            workflow_id=workflow_id, parent_job_id=parent.id, job_type=qa_type
+        )
+        idempotency_key = f"{qa_type}:{workflow_id}:{parent.id}"
+        existing = (
+            await session.scalars(
+                select(Job)
+                .where(
+                    or_(
+                        Job.id == qa_id,
+                        Job.idempotency_key == idempotency_key,
+                        (Job.job_type == qa_type)
+                        & (Job.input["parent_job_id"].astext == str(parent.id)),
+                    )
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        if event is not None or existing:
+            if (
+                event is None
+                or event.event_name != EventName.BUILD_COMPLETED
+                or event.workflow_id != workflow_id
+                or event.aggregate_type != aggregate_type
+                or event.aggregate_id != aggregate_id
+                or event.job_id != parent.id
+                or event.agent_run_id != manifest.producing_agent_run_id
+                or event.payload != payload
+                or len(existing) != 1
+            ):
+                raise BuildSettlementError("build replay conflicts with the stored event or QA job")
+            (qa,) = existing
+            dependencies = (
+                await session.scalars(
+                    select(JobDependency)
+                    .where(JobDependency.job_id == qa.id)
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+            if (
+                qa.id != qa_id
+                or qa.idempotency_key != idempotency_key
+                or qa.workflow_id != workflow_id
+                or qa.job_type != qa_type
+                or qa.object_type != "products"
+                or qa.object_id != build.product_id
+                or qa.owner_agent_id != definition.owner_agent_id
+                or qa.allowed_mode != mode
+                or qa.input != job_input
+                or qa.success_contract != {"output_model": output_contract}
+                or len(dependencies) != 1
+                or dependencies[0].depends_on_job_id != parent.id
+                or dependencies[0].satisfied_at != event.occurred_at
+            ):
+                raise BuildSettlementError("build replay conflicts with the stored QA lineage")
+            return ()
+
+        async with session.begin_nested():
+            await self.uow.events.append(
+                event_name=EventName.BUILD_COMPLETED,
+                aggregate_type=aggregate_type,
+                aggregate_id=aggregate_id,
+                workflow_id=workflow_id,
+                job_id=parent.id,
+                agent_run_id=manifest.producing_agent_run_id,
+                payload=payload,
+                dedupe_key=key,
+                occurred_at=occurred_at,
+            )
+            session.add(
+                Job(
+                    id=qa_id,
+                    workflow_id=workflow_id,
+                    job_type=qa_type,
+                    object_type="products",
+                    object_id=build.product_id,
+                    owner_agent_id=definition.owner_agent_id,
+                    status="PENDING",
+                    input=job_input,
+                    success_contract={"output_model": output_contract},
+                    scheduled_at=occurred_at,
+                    idempotency_key=idempotency_key,
+                    side_effect_class=definition.side_effect_class,
+                    retry_class=definition.retry_class,
+                    allowed_mode=mode,
+                )
+            )
+            await session.flush()
+            session.add(
+                JobDependency(job_id=qa_id, depends_on_job_id=parent.id, satisfied_at=occurred_at)
+            )
+            await session.flush()
+        return (qa_id,)
+
+    async def dispatch_fixture_qa(
+        self,
+        *,
+        parent_job_id: UUID,
+        spec: ProductSpec,
+        checkpoint_path: Path,
+        occurred_at: datetime,
+    ) -> Job:
+        """Route a prebuilt fixture checkpoint through the configured QA successor."""
+        from money_machine.agents.implementations.notion_product_builder import (
+            ProductBuildError,
+            require_same_spec,
+        )
+        from money_machine.agents.implementations.notion_variants import (
+            PHASE_QA,
+            load_variant_checkpoint,
+        )
+        from money_machine.application.build_spec import load_build_spec
+        from money_machine.application.fixture_run import fixture_run_namespace
+        from money_machine.persistence.tables import Job, Product, Shop, WorkflowRun
+
+        session = self.uow.session
+        simulation = AutonomyMode.SIMULATION.value
+        build_type = "ProductBuildJob"
+        parent = await session.get(Job, parent_job_id, populate_existing=True, with_for_update=True)
+        if (
+            parent is None
+            or parent.job_type != build_type
+            or parent.owner_agent_id != "A07"
+            or parent.allowed_mode != simulation
+            or parent.status not in {"RUNNING", "SUCCEEDED"}
+            or parent.lease_owner is not None
+            or parent.lease_expires_at is not None
+            or parent.object_type != "products"
+            or parent.object_id != spec.product_id
+            or parent.workflow_id != spec.workflow_id
+            or parent.success_contract != {"output_model": "FixtureLibraryOutput"}
+        ):
+            raise ProductBuildError("fixture QA requires its simulation build job")
+        run_id = parent.input.get("run_id")
+        if (
+            not isinstance(run_id, str)
+            or fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id) is None
+            or parent.input != {"mode": "fixture", "run_id": run_id}
+            or parent.idempotency_key != f"fixture:{run_id}:{build_type}"
+        ):
+            raise ProductBuildError("fixture QA build input does not identify a fixture run")
+        namespace = fixture_run_namespace(run_id)
+        if (parent.id, spec.workflow_id, spec.product_id, spec.spec_id) != (
+            uuid5(namespace, build_type),
+            uuid5(namespace, "workflow"),
+            uuid5(namespace, "product"),
+            uuid5(namespace, "spec"),
+        ):
+            raise ProductBuildError("fixture QA build identity disagrees with the fixture run")
+
+        workflow = await session.get(WorkflowRun, spec.workflow_id, populate_existing=True)
+        product = await session.get(Product, spec.product_id, populate_existing=True)
+        if (
+            workflow is None
+            or workflow.workflow_type != "fixture_recovery"
+            or product is None
+            or product.workflow_id != workflow.id
+            or product.shop_id != workflow.shop_id
+        ):
+            raise ProductBuildError("fixture QA product and workflow disagree")
+        shop = await session.get(Shop, workflow.shop_id, populate_existing=True)
+        if shop is None or shop.name != f"fixture:{run_id}":
+            raise ProductBuildError("fixture QA workflow does not belong to the fixture shop")
+        persisted_spec = await load_build_spec(
+            session,
+            spec_id=spec.spec_id,
+            product_id=spec.product_id,
+            workflow_id=spec.workflow_id,
+            version=spec.version,
+        )
+        if persisted_spec != spec:
+            raise ProductBuildError("fixture QA spec disagrees with the persisted build spec")
+        checkpoint, _ = load_variant_checkpoint(checkpoint_path)
+        require_same_spec(checkpoint, persisted_spec)
+        if not checkpoint.variants or checkpoint.next_phase != PHASE_QA:
+            raise ProductBuildError("fixture QA requires the variants checkpoint")
+
+        event_name = EventName.BUILD_COMPLETED
+        qa_type = "ProductQAJob"
+        definition = _job_definition(qa_type)
+        if (
+            load_event_successor_map().get(event_name) != [qa_type]
+            or definition.owner_agent_id != "A09"
+            or definition.allowed_modes[:1] != (simulation,)
+        ):
+            raise ProductBuildError("workflow configuration does not admit fixture QA")
+
+        key = f"fixture-qa:{event_name}:{parent.id}"
+        payload: dict[str, object] = {
+            "mode": "fixture",
+            "run_id": run_id,
+            "spec_id": str(spec.spec_id),
+        }
+        output_model = (
+            definition.output_contracts[0] if definition.output_contracts else "AgentResult"
+        )
+        qa_input = {"parent_job_id": str(parent.id), **payload}
+        qa_id = self._derive_successor_job_id(
+            workflow_id=workflow.id, parent_job_id=parent.id, job_type=qa_type
+        )
+        qa_key = f"{qa_type}:{workflow.id}:{parent.id}"
+        event = await self.uow.events.by_dedupe_key(key)
+        existing = (
+            await session.scalars(
+                select(Job)
+                .where(
+                    or_(
+                        Job.id == qa_id,
+                        Job.idempotency_key == qa_key,
+                        (Job.job_type == qa_type)
+                        & (Job.input["parent_job_id"].astext == str(parent.id)),
+                    )
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        if event is not None or existing:
+            if (
+                event is None
+                or event.event_name != event_name
+                or event.workflow_id != workflow.id
+                or event.aggregate_type != "products"
+                or event.aggregate_id != product.id
+                or event.job_id != parent.id
+                or event.agent_run_id is not None
+                or event.payload != payload
+                or len(existing) != 1
+            ):
+                raise ProductBuildError("fixture QA replay conflicts with the stored handoff")
+            (qa,) = existing
+            if (
+                qa.id != qa_id
+                or qa.idempotency_key != qa_key
+                or qa.workflow_id != workflow.id
+                or qa.job_type != qa_type
+                or qa.object_type != "products"
+                or qa.object_id != product.id
+                or qa.owner_agent_id != definition.owner_agent_id
+                or qa.allowed_mode != simulation
+                or qa.success_contract != {"output_model": output_model}
+                or qa.input != qa_input
+            ):
+                raise ProductBuildError("fixture QA replay conflicts with the stored QA job")
+            return qa
+
+        async with session.begin_nested():
+            await self.uow.events.append(
+                event_name=event_name,
+                aggregate_type="products",
+                aggregate_id=product.id,
+                workflow_id=workflow.id,
+                job_id=parent.id,
+                payload=payload,
+                dedupe_key=key,
+                occurred_at=occurred_at,
+            )
+            await self._create_successor_job(
+                workflow_id=workflow.id,
+                parent_job_id=parent.id,
+                aggregate_id=product.id,
+                job_type=qa_type,
+                occurred_at=occurred_at,
+            )
+            qa = await session.get(Job, qa_id)
+            assert qa is not None
+            qa.object_id = product.id
+            qa.input = qa_input
+            await session.flush()
+        return qa
 
     async def create_successors(
         self,
@@ -94,6 +556,10 @@ class SuccessorFactory:
         Returns the IDs of created successor jobs.
         Raises ValueError if event is unknown (fail closed).
         """
+        if event_name is EventName.DEDUPE_PASSED:
+            raise BuildDispatchError("DEDUPE_PASSED requires validated event dispatch")
+        if event_name is EventName.BUILD_COMPLETED:
+            raise BuildSettlementError("BUILD_COMPLETED requires validated event dispatch")
         if occurred_at is None:
             occurred_at = datetime.now(UTC)
 
@@ -311,21 +777,9 @@ class SuccessorFactory:
         """
         from money_machine.persistence.tables import Job
 
-        # Use the UNIFIED cached config (should-fix B-2: no dual YAML load)
-        _event_map, workflows_config = load_workflows_config()
-
-        # Find job definition for this job_type
-        job_def = None
-        for workflow in workflows_config.workflows:
-            for job in workflow.jobs:
-                if job.job_type == job_type:
-                    job_def = job
-                    break
-            if job_def:
-                break
-
-        if job_def is None:
-            raise ValueError(f"Job type '{job_type}' not found in workflow configuration")
+        if job_type == "ProductBuildJob":
+            raise BuildDispatchError("ProductBuildJob requires a verified dedupe PASS")
+        job_def = _job_definition(job_type)
 
         # DraftListingJob is one row per product aggregate (D-0034).
         # A second workflow must not insert another.

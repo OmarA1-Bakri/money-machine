@@ -7,7 +7,7 @@ import inspect
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from money_machine.agents.implementations.notion_product_builder import (
     PRODUCT_ID_PROPERTY,
@@ -71,18 +71,14 @@ def decode(value: Any) -> Any:
     return {key: decode(item) for key, item in value.items()}
 
 
-def _restore_snapshot(probe: FixtureNotionAdapter, path: Path, *, require_existing: bool) -> None:
+def _snapshot_payload(raw: bytes) -> dict[str, dict[str, object]]:
+    """Decode one snapshot without touching the file it came from."""
     try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        if require_existing:
-            raise ProductBuildError("fixture provider snapshot is missing") from None
-        return
-    except (OSError, UnicodeError):
+        text = raw.decode("utf-8")
+    except UnicodeError:
         raise ProductBuildError("fixture provider snapshot could not be read") from None
-
     try:
-        payload = decode(json.loads(raw))
+        payload = decode(json.loads(text))
     except (AttributeError, TypeError, ValueError, RecursionError):
         raise ProductBuildError("fixture provider snapshot is invalid") from None
     if type(payload) is not dict or set(payload) != set(COLLECTION_TYPES):
@@ -94,7 +90,38 @@ def _restore_snapshot(probe: FixtureNotionAdapter, path: Path, *, require_existi
             for identifier, record in records.items()
         ):
             raise ProductBuildError("fixture provider snapshot collection is invalid")
-        setattr(probe, name, records)
+    return cast(dict[str, dict[str, object]], payload)
+
+
+def _apply_snapshot(probe: FixtureNotionAdapter, payload: dict[str, dict[str, object]]) -> None:
+    for name in COLLECTION_TYPES:
+        setattr(probe, name, payload[name])
+
+
+def restore_probe(data: bytes) -> FixtureNotionAdapter:
+    """Restore saved simulated state from bytes only.
+
+    Nothing is read from or written to disk, and no adapter call persists. A
+    caller that already holds immutable evidence can therefore inspect it
+    without changing the evidence bytes.
+    """
+    if type(data) is not bytes:
+        raise ProductBuildError("fixture provider snapshot is invalid")
+    probe = FixtureNotionAdapter()
+    _apply_snapshot(probe, _snapshot_payload(data))
+    return probe
+
+
+def _restore_snapshot(probe: FixtureNotionAdapter, path: Path, *, require_existing: bool) -> None:
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        if require_existing:
+            raise ProductBuildError("fixture provider snapshot is missing") from None
+        return
+    except OSError:
+        raise ProductBuildError("fixture provider snapshot could not be read") from None
+    _apply_snapshot(probe, _snapshot_payload(raw))
 
 
 def durable_probe(

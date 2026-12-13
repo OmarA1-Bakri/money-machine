@@ -207,6 +207,7 @@ async def test_append_only_tables_refuse_updates_and_deletes(engine: AsyncEngine
     assert set(triggers) == {
         "agent_runs_start_is_write_once",
         "events_are_append_only",
+        "notion_builds_agent_run_is_write_once",
         "product_specs_build_spec_is_write_once",
         "receipts_are_append_only",
     }
@@ -229,6 +230,7 @@ async def test_downgrade_removes_the_append_only_triggers(
                 text(
                     "SELECT count(*) FROM pg_proc"
                     " WHERE proname IN ('money_machine_refuse_mutation',"
+                    " 'money_machine_protect_notion_build_run',"
                     " 'money_machine_protect_product_build_spec')"
                 )
             )

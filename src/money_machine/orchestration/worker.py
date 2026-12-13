@@ -9,18 +9,33 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final
 
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+
 from money_machine.agents.base import AgentNotCommissionedError
+from money_machine.agents.implementations.simulated_product_build import SimulatedProductBuildAgent
 from money_machine.agents.registry import AgentRegistry
 from money_machine.agents.runtime import AgentRunner
+from money_machine.application.build_dispatch import BuildDispatchError, load_dispatched_build_spec
+from money_machine.application.build_settlement import (
+    BuildSettlementError,
+    lock_build_lease,
+    stage_primary_build,
+    stage_rolled_back_build_dispatch,
+    verify_prior_build_rollbacks,
+)
+from money_machine.application.build_spec import BuildSpecError
 from money_machine.config.runtime import load_runtime_settings
 from money_machine.config.settings import AgentCommissioningState
-from money_machine.domain.enums import JobStatus
+from money_machine.domain.enums import AgentRunStatus, JobStatus
 from money_machine.domain.errors import InvalidTransitionError
+from money_machine.domain.events import EventName
 from money_machine.domain.models.jobs import AgentResult, JobEnvelope
 from money_machine.integrations.llm.fake_provider import FakeLLMProvider
 from money_machine.orchestration._foundation import unavailable
@@ -36,7 +51,7 @@ from money_machine.persistence.database import (
     create_engine,
     create_session_factory,
 )
-from money_machine.persistence.tables import Job
+from money_machine.persistence.tables import AgentRun, Job, Product
 from money_machine.persistence.unit_of_work import UnitOfWork, unit_of_work
 
 LOGGER: Final = logging.getLogger(__name__)
@@ -233,12 +248,19 @@ async def _execute_job_with_runner(
     job: Job,
     worker_id: str,
     now: datetime,
+    *,
+    simulation_evidence_root: Path | None = None,
 ) -> AgentResult | None:
     """Execute one job via AgentRunner, persist result, emit events, create successors.
 
     Returns the AgentResult on success, or None if execution failed.
     This is the REAL claim path: claim → execute → persist → event → successor.
     """
+    if job.job_type == "ProductBuildJob":
+        return await _execute_leased_build(
+            runner, uow, job, worker_id, now, simulation_evidence_root
+        )
+
     try:
         # Convert Job row to JobEnvelope
         envelope = _job_envelope(job)
@@ -290,8 +312,6 @@ async def _execute_job_with_runner(
         )
 
         # Determine final status from result
-        from money_machine.domain.enums import AgentRunStatus
-
         if result.status == AgentRunStatus.SUCCESS:
             final_status = JobStatus.SUCCEEDED
         elif result.status == AgentRunStatus.FAILURE:
@@ -373,6 +393,146 @@ async def _execute_job_with_runner(
         return None
 
 
+async def _execute_leased_build(
+    runner: AgentRunner,
+    uow: UnitOfWork,
+    job: Job,
+    worker_id: str,
+    now: datetime,
+    evidence_root: Path | None,
+) -> AgentResult | None:
+    """Run the authorized fixture and settle it in the caller's job transaction."""
+    job_id, attempt = job.id, job.attempt
+    session = uow.session
+    try:
+        job = await lock_build_lease(session, job_id=job_id, worker_id=worker_id, attempt=attempt)
+        try:
+            if evidence_root is None:
+                raise BuildDispatchError("simulation build execution is disabled")
+            spec = await load_dispatched_build_spec(session, job)
+            prior_active_run = await session.scalar(
+                select(AgentRun.id)
+                .where(
+                    AgentRun.job_id == job_id,
+                    AgentRun.status == "RUNNING",
+                    AgentRun.job_attempt < attempt,
+                )
+                .limit(1)
+            )
+            if prior_active_run is not None:
+                raise BuildDispatchError("a prior build attempt still has an unresolved run")
+            await verify_prior_build_rollbacks(
+                session,
+                job=job,
+                spec=spec,
+                evidence_root=evidence_root,
+                current_attempt=attempt,
+            )
+        except (BuildDispatchError, BuildSpecError, BuildSettlementError) as error:
+            await lock_build_lease(session, job_id=job_id, worker_id=worker_id, attempt=attempt)
+            await release_lease(
+                session,
+                job_id=job_id,
+                worker_id=worker_id,
+                final_status=JobStatus.BLOCKED,
+                now=datetime.now(UTC),
+            )
+            await uow.commit()
+            LOGGER.warning("Build job %s refused: %s", job_id, error)
+            return None
+
+        async def fence_terminal_run() -> None:
+            await lock_build_lease(session, job_id=job_id, worker_id=worker_id, attempt=attempt)
+            # Coordinate with FK locks for new versions of this product's spec.
+            product = await session.get(Product, spec.product_id, with_for_update=True)
+            if product is None or await load_dispatched_build_spec(session, job) != spec:
+                raise BuildSettlementError("build authorization changed during execution")
+
+        result, receipt = await runner.execute(
+            session,
+            job=_job_envelope(job),
+            agent=SimulatedProductBuildAgent(
+                spec=spec, evidence_root=evidence_root, allowed_mode=job.allowed_mode
+            ),
+            production=False,
+            run_at=now,
+            lease_owner=worker_id,
+            simulation_terminal_fence=fence_terminal_run,
+        )
+        expires_at = job.lease_expires_at
+        payload = None
+        if result.status == AgentRunStatus.SUCCESS:
+            payload = await stage_primary_build(
+                session, job=job, result=result, spec=spec, evidence_root=evidence_root
+            )
+            final_status = JobStatus.SUCCEEDED
+        else:
+            final_status = (
+                JobStatus.FAILED if result.status == AgentRunStatus.FAILURE else JobStatus.BLOCKED
+            )
+        settled_at = datetime.now(UTC)
+        await release_lease(
+            session,
+            job_id=job_id,
+            worker_id=worker_id,
+            final_status=final_status,
+            now=settled_at,
+        )
+        if payload is not None:
+            transaction = session.get_transaction()
+            try:
+                (qa_job_id,) = await EventDispatcher(uow).dispatch(
+                    event_name=EventName.BUILD_COMPLETED,
+                    aggregate_type="Job",
+                    aggregate_id=job_id,
+                    workflow_id=job.workflow_id,
+                    job_id=job_id,
+                    payload=payload,
+                    occurred_at=settled_at,
+                )
+            except (ValueError, SQLAlchemyError):
+                raise
+            except Exception:
+                # The dispatcher stages local writes in this transaction. Only account for
+                # an interruption while that same transaction can still be rolled back.
+                if (
+                    expires_at is None
+                    or transaction is None
+                    or session.get_transaction() is not transaction
+                    or not transaction.is_active
+                ):
+                    raise
+                await uow.rollback()
+                if session.in_transaction():
+                    raise
+                await stage_rolled_back_build_dispatch(
+                    session,
+                    job_id=job_id,
+                    worker_id=worker_id,
+                    attempt=attempt,
+                    lease_expires_at=expires_at,
+                    result=result,
+                    run_completed_at=receipt.completed_at,
+                    spec=spec,
+                    evidence_root=evidence_root,
+                )
+                await uow.commit()
+                LOGGER.warning("Recorded rolled-back simulation build dispatch for job %s", job_id)
+                return None
+            LOGGER.debug("Staged QA job %s for build %s", qa_job_id, job_id)
+        if expires_at is None or expires_at <= datetime.now(UTC):
+            raise BuildSettlementError("simulation build lease expired during settlement")
+        await uow.commit()
+        LOGGER.info(
+            "Settled build job %s and agent run %s as %s", job_id, receipt.run_id, final_status
+        )
+        return result
+    except Exception:
+        await uow.rollback()
+        LOGGER.exception("Simulation build settlement refused for job %s", job_id)
+        return None
+
+
 async def _worker_loop() -> None:
     """Main worker loop: claim jobs, execute via AgentRunner, emit events, create successors.
 
@@ -395,6 +555,9 @@ async def _worker_loop() -> None:
         repo_root,
         provider=FakeLLMProvider(),
     )
+    simulation_evidence_root = None
+    if os.environ.get("MONEY_MACHINE_ENABLE_SIMULATED_BUILDS") == "1":
+        simulation_evidence_root = repo_root / settings.storage.artifact_root / "simulated-builds"
 
     worker_id = deterministic_worker_id(1)
 
@@ -436,6 +599,7 @@ async def _worker_loop() -> None:
                     job,
                     worker_id,
                     now,
+                    simulation_evidence_root=simulation_evidence_root,
                 )
     finally:
         await engine.dispose()

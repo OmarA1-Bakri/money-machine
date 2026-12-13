@@ -28,6 +28,7 @@ from money_machine.integrations.etsy.sales_reader import EtsySalesReader
 from money_machine.persistence import tables as t
 from tests.integration.factories import NOW, make_shop
 from tests.integration.test_build_provenance import SeededBuild
+from tests.integration.test_build_provenance import legacy_build as legacy_build
 from tests.integration.test_build_provenance import seeded_build as seeded_build
 
 # Reuse the reader payloads and publication evidence from their focused suites.
@@ -217,6 +218,20 @@ async def test_replays_saved_build_and_reconciles_current_refunds(
         assert reversed_sale.mode == "simulation"
         assert reversed_sale.real_revenue_proven is False
         assert len(transport.calls) == 12
+
+
+async def test_reviews_legacy_build_only_as_simulation(
+    session: AsyncSession, legacy_build: SeededBuild
+) -> None:
+    interval = await _synthetic_interval(session, legacy_build)
+
+    result = await _review(session, _transport(), interval)
+    assert isinstance(result, SimulatedAutonomousSaleReview)
+    assert result.mode == "simulation"
+    assert result.real_revenue_proven is False
+    assert result.build.reason is BuildProvenanceReason.RUN_LINK_MISSING
+    assert result.build.lineage is not None
+    assert result.build.lineage.agent_run_id is None
 
 
 async def test_refuses_ambiguous_paused_simulated_manual_and_wrong_shop_intervals(

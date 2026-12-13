@@ -29,6 +29,7 @@ class BuildProvenanceReason(StrEnum):
     BUILD_MISMATCH = "BUILD_MISMATCH"
     JOB_MISMATCH = "JOB_MISMATCH"
     RUN_MISSING = "RUN_MISSING"
+    RUN_LINK_MISSING = "RUN_LINK_MISSING"
     RUN_MISMATCH = "RUN_MISMATCH"
     FIXTURE_EXECUTION = "FIXTURE_EXECUTION"
     MANUAL_EXECUTION = "MANUAL_EXECUTION"
@@ -53,8 +54,12 @@ class PersistedBuildLineage:
     database definition state. They are displayed separately and never decide
     authority, because both can change after a run started.
 
-    ``start_evidence`` is the A07 execution context persisted with the run before it
-    executed. ``historical_commissioning_state`` and ``historical_allowed_mode`` are
+    ``agent_run_id`` is the saved producer link. For a legacy build with no link, the
+    unique eligible run supplies historical diagnostics only. Its identity is not
+    attributed to the build.
+
+    ``start_evidence`` is the A07 execution context persisted before the run executed.
+    ``historical_commissioning_state`` and ``historical_allowed_mode`` are
     read from that immutable context. They are ``None`` when the context is absent or
     unusable: unknown is not evidence of commissioning, and the current configuration
     must not fill the gap.
@@ -62,7 +67,7 @@ class PersistedBuildLineage:
 
     identity: ListingVersionIdentity
     job_id: UUID
-    agent_run_id: UUID
+    agent_run_id: UUID | None
     agent_definition_id: UUID
     delivery_artifact_ids: tuple[UUID, ...]
     qa_completed_at: datetime
@@ -92,10 +97,11 @@ async def inspect_build_provenance(
     each delivery artifact must all be complete by the saved QA verdict. Delivery
     membership comes from the listing and QA relations.
 
-    Authority is decided only by ``agent_runs.execution_context``, the A07 start
-    context written before the run executed. The current job ceiling and current agent
-    definition state are returned for display but cannot upgrade or erase the recorded
-    start evidence. Even a fully commissioned, gated, live-ceiling start context is
+    Run attribution requires the saved producer link to identify the sole eligible
+    run. Legacy builds with no link retain diagnostics under ``RUN_LINK_MISSING``.
+    For a linked run, authority depends on the recorded A07 start context. The current
+    job ceiling and agent definition state are returned for display. Even a fully
+    commissioned, gated, live-ceiling start context is
     only ``EXECUTION_UNATTESTED``: no durable evidence of the run's actual effects
     exists, so it cannot establish that live execution happened.
     """
@@ -136,6 +142,7 @@ async def inspect_build_provenance(
                     build.completed_at <= qa.completed_at,
                 ).label("build_matches"),
                 build.completed_at,
+                build.agent_run_id,
                 and_(
                     job.job_type == "ProductBuildJob",
                     job.owner_agent_id == "A07",
@@ -213,7 +220,7 @@ async def inspect_build_provenance(
             .execution_options(autoflush=False)
         )
     ).all()
-    if len(runs) != 1:
+    if len(runs) != 1 or (row.agent_run_id is not None and runs[0].id != row.agent_run_id):
         reason = (
             BuildProvenanceReason.RUN_MISMATCH
             if row.job_matches
@@ -238,12 +245,14 @@ async def inspect_build_provenance(
     mode = AutonomyMode(row.allowed_mode)
     commissioning_state = AgentCommissioningState(agent.commissioning_state)
     reason, start_evidence = _authority_boundary(agent.execution_context)
+    if row.agent_run_id is None:
+        reason = BuildProvenanceReason.RUN_LINK_MISSING
     return BuildProvenanceInspection(
         reason,
         PersistedBuildLineage(
             identity=identity,
             job_id=row.job_id,
-            agent_run_id=agent.id,
+            agent_run_id=row.agent_run_id,
             agent_definition_id=agent.definition_id,
             delivery_artifact_ids=deliveries,
             qa_completed_at=row.qa_completed_at,

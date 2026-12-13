@@ -22,7 +22,6 @@ from money_machine.agents.implementations.notion_product_builder import (
     ProductBuildCheckpoint,
     ProductBuildError,
     require_probe,
-    require_same_spec,
 )
 from money_machine.agents.implementations.notion_progress import (
     load_payload,
@@ -60,6 +59,7 @@ from money_machine.orchestration.idempotency import (
 )
 from money_machine.orchestration.leases import release_lease
 from money_machine.orchestration.retry import evaluate_retry
+from money_machine.orchestration.successor_factory import SuccessorFactory
 from money_machine.orchestration.transition_guard import require_job_transition
 from money_machine.persistence import tables as t
 from money_machine.persistence.unit_of_work import UnitOfWork
@@ -84,14 +84,9 @@ async def run_fixture_qa_jobs(
 ) -> ProductBuildCheckpoint:
     """Execute one bounded formula repair and automatic retest, in simulation only."""
     require_probe(probe)
-    require_same_spec(_checkpoint(path), spec)
-    if (
-        build_job.allowed_mode != "simulation"
-        or build_job.job_type != "ProductBuildJob"
-        or build_job.workflow_id != spec.workflow_id
-        or build_job.object_id != spec.product_id
-    ):
-        raise ProductBuildError("fixture QA requires its simulation build job")
+    first = await SuccessorFactory(uow).dispatch_fixture_qa(
+        parent_job_id=build_job.id, spec=spec, checkpoint_path=path, occurred_at=recorded_at
+    )
     observer = AgentRunObserver(
         uow=uow,
         telemetry=PostHogClient(TelemetryConfig(version=1, enabled=False, allowed_events=())),
@@ -285,7 +280,6 @@ async def run_fixture_qa_jobs(
         _link_execution(path, job, run)
         return verdict
 
-    first = await successor(build_job, EventName.BUILD_COMPLETED, "ProductQAJob")
     verdict = await execute(first, qa)
     if verdict == "BLOCKED":
         await uow.commit()

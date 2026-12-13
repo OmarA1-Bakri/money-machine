@@ -65,6 +65,45 @@ async def _load(session: AsyncSession, spec: ProductSpec) -> ProductSpec:
     )
 
 
+_LINK_SCHEMA = text("""
+    SELECT
+        EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND table_name = 'notion_builds'
+              AND column_name = 'agent_run_id'
+        ),
+        EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'notion_builds'::regclass
+              AND conname = 'fk_notion_builds_agent_run_id_agent_runs'
+              AND contype = 'f'
+        ),
+        EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'agent_runs'::regclass
+              AND conname = 'uq_agent_runs_id_job_id'
+              AND contype = 'u'
+        ),
+        EXISTS (
+            SELECT 1 FROM pg_trigger
+            WHERE tgrelid = 'notion_builds'::regclass
+              AND tgname = 'notion_builds_agent_run_is_write_once'
+              AND NOT tgisinternal
+        ),
+        EXISTS (
+            SELECT 1 FROM pg_proc
+            WHERE proname = 'money_machine_protect_notion_build_run'
+        )
+""")
+
+
+async def _assert_link_schema_intact(session: AsyncSession) -> None:
+    """The new migration's objects survived the refused downgrade's atomic rollback."""
+    row = (await session.execute(_LINK_SCHEMA)).one()
+    assert tuple(row) == (True, True, True, True, True), tuple(row)
+
+
 async def test_fixture_persists_the_complete_spec_for_an_independent_session(
     saved_spec: tuple[fixture_run.FixtureRun, ProductSpec],
     session_factory: async_sessionmaker[AsyncSession],
@@ -188,10 +227,15 @@ async def test_downgrade_refuses_to_discard_committed_specs(
     session: AsyncSession,
 ) -> None:
     _, spec = saved_spec
+    starting_revision = await session.scalar(text("SELECT version_num FROM alembic_version"))
+    assert starting_revision == "f6a7b8c9d0e1"
     with pytest.raises(RuntimeError, match="cannot downgrade while product specs retain"):
         await asyncio.to_thread(downgrade, migrated_url, repository_root, "d4e5f6a7b8c9")
-    assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "e5f6a7b8c9d0"
+    assert (
+        await session.scalar(text("SELECT version_num FROM alembic_version")) == starting_revision
+    )
     assert await _load(session, spec) == spec
+    await _assert_link_schema_intact(session)
 
 
 async def test_downgrade_waits_for_the_first_concurrent_spec_insert(
@@ -204,7 +248,12 @@ async def test_downgrade_waits_for_the_first_concurrent_spec_insert(
               AND mode = 'AccessExclusiveLock' AND NOT granted
         )
     """)
+    # Start at the predecessor revision so the downgrade reaches e5's product_specs
+    # DDL lock; at head, f6's agent_runs DDL waits on the writer's uncommitted rows.
+    await asyncio.to_thread(downgrade, migrated_url, repository_root, "e5f6a7b8c9d0")
     async with session_factory() as writer:
+        starting_revision = await writer.scalar(text("SELECT version_num FROM alembic_version"))
+        assert starting_revision == "e5f6a7b8c9d0"
         shop = await make_shop(writer)
         workflow = await make_workflow(writer, shop)
         job = await make_job(writer, workflow)
@@ -258,7 +307,9 @@ async def test_downgrade_waits_for_the_first_concurrent_spec_insert(
     assert isinstance(outcome, RuntimeError)
     assert "cannot downgrade while product specs retain" in str(outcome)
     async with session_factory() as fresh:
-        assert await fresh.scalar(text("SELECT version_num FROM alembic_version")) == "e5f6a7b8c9d0"
+        assert (
+            await fresh.scalar(text("SELECT version_num FROM alembic_version")) == starting_revision
+        )
         saved = await fresh.get(t.ProductSpec, spec_id)
         assert saved is not None and saved.build_spec == {}
 

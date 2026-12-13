@@ -738,6 +738,8 @@ class AgentRun(Identified):
     completed_at: Mapped[datetime | None] = moment(nullable=True)
 
     __table_args__ = (
+        # Target for the Notion build's same-job run link.
+        UniqueConstraint("id", "job_id"),
         # Composite foreign keys, so the denormalised lineage cannot disagree with the rows
         # it cites: a run cannot claim an agent version or a prompt hash it did not use.
         ForeignKeyConstraint(
@@ -1085,6 +1087,7 @@ class NotionBuild(Identified):
     spec_id: Mapped[UUID] = ref("product_specs.id")
     variant_id: Mapped[UUID | None] = ref("product_variants.id", nullable=True)
     job_id: Mapped[UUID] = ref("jobs.id")
+    agent_run_id: Mapped[UUID | None] = mapped_column(PgUUID(as_uuid=True), nullable=True)
     build_kind: Mapped[str] = state("build_kind", BUILD_KINDS)
     build_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     checkpoint_names: Mapped[list[Any]] = mapped_column(JsonB, nullable=False, default=list)
@@ -1094,7 +1097,14 @@ class NotionBuild(Identified):
     completed_at: Mapped[datetime | None] = moment(nullable=True)
     created_at: Mapped[datetime] = moment(default_now=True)
 
-    __table_args__ = (UniqueConstraint("product_id", "build_kind", "build_version", "variant_id"),)
+    __table_args__ = (
+        UniqueConstraint("product_id", "build_kind", "build_version", "variant_id"),
+        ForeignKeyConstraint(
+            ["agent_run_id", "job_id"],
+            ["agent_runs.id", "agent_runs.job_id"],
+            ondelete="RESTRICT",
+        ),
+    )
 
 
 class ProductFact(Identified):

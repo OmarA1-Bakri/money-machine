@@ -92,6 +92,11 @@ RAW_PRODUCT_SPEC_IDENTITY = "raw_product_spec_identity"
 STRATEGY_WRAPPER_KEYS = frozenset({"execution_kind", "prompt_used", RAW_PRODUCT_SPEC_IDENTITY})
 
 
+def fixture_run_namespace(run_id: str) -> UUID:
+    """Derive the shared namespace for a fixture journey and its QA handoff."""
+    return uuid5(NAMESPACE_URL, "money-machine:fixture:" + run_id)
+
+
 def _raw_spec_provenance(value: Any) -> dict[str, str]:
     """Validate the explicit record of the ids A05 generated before fixture remapping."""
     if not isinstance(value, dict) or set(value) != {"spec_id", "product_id"}:
@@ -190,7 +195,7 @@ class FixtureRun:
         self.run_id = run_id
         self.directory = root.resolve() / run_id / "e2e"
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.namespace = uuid5(NAMESPACE_URL, "money-machine:fixture:" + run_id)
+        self.namespace = fixture_run_namespace(run_id)
         self.when = datetime(2026, 10, 20, 21, 14, 45, tzinfo=UTC)
         receipts_path = self.directory / "receipts.jsonl"
         self.receipts = (

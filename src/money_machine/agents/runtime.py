@@ -8,6 +8,7 @@ this module executes agents only when invoked directly.
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -121,17 +122,25 @@ class AgentRunner:
         production: bool = True,
         run_at: datetime | None = None,
         lease_owner: str | None = None,
+        simulation_terminal_fence: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[AgentResult, AgentRunReceipt]:
         """Execute one agent for a job and return its durable receipt.
 
         A07 requires a dedicated owning session/UoW and its actual lease owner.
-        Its start and terminal checkpoints commit that UoW. Caller-managed
+        Its start checkpoint commits that UoW. The canonical simulation worker
+        supplies a lease fence and owns the terminal transaction. Other A07
+        callers retain the runner's terminal commit. Caller-managed
         explicit/nested transactions are refused before executing or committing.
         Other agents retain the existing caller-controlled transaction behavior.
         """
         logical_run_at = run_at or datetime.now(tz=UTC)
         definition = self.definition_for_job(job)
         durable_start = definition.agent_id == "A07"
+        if simulation_terminal_fence is not None and (
+            not durable_start or production or job.job_type != "ProductBuildJob"
+        ):
+            raise AgentRegistryError("terminal settlement fence requires an A07 simulation build")
+        commit_terminal_run = durable_start and simulation_terminal_fence is None
         transaction = session.sync_session.get_transaction()
         if durable_start and (
             not lease_owner
@@ -223,7 +232,7 @@ class AgentRunner:
         try:
             result = await agent.execute(context)
         except AgentNotCommissionedError as error:
-            if durable_start:
+            if commit_terminal_run:
                 await observer.finalize_run(
                     observation_context,
                     status=AgentRunStatus.BLOCKED,
@@ -233,6 +242,8 @@ class AgentRunner:
                 await observer.uow.commit()
             raise
         except Exception as error:
+            if simulation_terminal_fence is not None:
+                await simulation_terminal_fence()
             completed_at = datetime.now(tz=UTC)
             if completed_at < observation_context.started_at:
                 completed_at = observation_context.started_at
@@ -248,7 +259,7 @@ class AgentRunner:
                 error=contract_error,
                 completed_at=completed_at,
             )
-            if durable_start:
+            if commit_terminal_run:
                 await observer.uow.commit()
             receipt = _receipt_from_run(run, error=contract_error)
             failure = AgentResult(
@@ -285,7 +296,7 @@ class AgentRunner:
         ):
             identity_error = "agent result must cite its actual agent and prompt identity"
         if identity_error is not None:
-            if durable_start:
+            if commit_terminal_run:
                 await observer.finalize_run(
                     observation_context,
                     status=AgentRunStatus.FAILURE,
@@ -295,6 +306,8 @@ class AgentRunner:
                 await observer.uow.commit()
             raise AgentRegistryError(identity_error)
 
+        if simulation_terminal_fence is not None:
+            await simulation_terminal_fence()
         completed_at = datetime.now(tz=UTC)
         if completed_at < observation_context.started_at:
             completed_at = observation_context.started_at
@@ -305,7 +318,7 @@ class AgentRunner:
             error=result.error,
             completed_at=completed_at,
         )
-        if durable_start:
+        if commit_terminal_run:
             await observer.uow.commit()
         receipt = _receipt_from_run(run, error=result.error)
         return result, receipt

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import pytest
@@ -103,6 +103,7 @@ async def _seed_build(
     allowed_mode: str = AutonomyMode.SIMULATION.value,
     current_state: str = "TESTED",
     current_evidence: list[dict[str, str]] | None = None,
+    saved_producer: Literal["current", "legacy", "stale", "failed", "duplicate"] = "current",
 ) -> SeededBuild:
     """Insert one complete build lineage with its start evidence already stamped.
 
@@ -194,18 +195,44 @@ async def _seed_build(
         started_at=NOW,
         completed_at=NOW + timedelta(seconds=2),
     )
+    session.add(run)
+    await session.flush()
+    producer_id = run.id if saved_producer != "legacy" else None
+    if saved_producer not in {"current", "legacy"}:
+        failed = saved_producer == "failed"
+        other_run = t.AgentRun(
+            id=new_id(),
+            job_id=job.id,
+            agent_definition_id=definition.id,
+            agent_id="A07",
+            agent_definition_version=1,
+            prompt_version_id=prompt.id,
+            prompt_reference=prompt.prompt_reference,
+            prompt_sha256=prompt.sha256,
+            run_number=2,
+            job_attempt=0 if saved_producer == "stale" else 1,
+            lease_owner="other-worker",
+            status="FAILURE" if failed else "SUCCESS",
+            error={"code": "fixture", "message": "Build failed"} if failed else None,
+            started_at=NOW,
+            completed_at=NOW + timedelta(seconds=2),
+        )
+        session.add(other_run)
+        await session.flush()
+        producer_id = other_run.id
     build = t.NotionBuild(
         id=new_id(),
         product_id=product.id,
         spec_id=spec.id,
         job_id=job.id,
+        agent_run_id=producer_id,
         build_kind="PRIMARY",
         build_version=1,
         created_at=NOW,
         completed_at=NOW + timedelta(seconds=1),
     )
     listing = t.EtsyListing(id=new_id(), shop_id=shop.id, product_id=product.id)
-    session.add_all([run, build, listing])
+    session.add_all([build, listing])
     await session.flush()
     qa = t.QaResult(
         id=new_id(),
@@ -279,6 +306,39 @@ async def _live_build(session: AsyncSession) -> SeededBuild:
 @pytest.fixture
 async def seeded_build(session: AsyncSession) -> SeededBuild:
     return await _seed_build(session)
+
+
+@pytest.fixture
+async def legacy_build(session: AsyncSession) -> SeededBuild:
+    return await _seed_build(
+        session,
+        saved_producer="legacy",
+        execution_context=_commissioned_live_context(),
+        allowed_mode=AutonomyMode.LIVE.value,
+    )
+
+
+@pytest.mark.parametrize("saved_producer", ["stale", "failed", "duplicate"])
+async def test_refuses_conflicting_saved_producer(
+    session: AsyncSession, saved_producer: Literal["stale", "failed", "duplicate"]
+) -> None:
+    build = await _seed_build(session, saved_producer=saved_producer)
+
+    result = await inspect_build_provenance(session, build.identity)
+    assert result.reason is BuildProvenanceReason.RUN_MISMATCH
+    assert result.lineage is None
+
+
+async def test_legacy_build_does_not_attribute_a_producer(
+    session: AsyncSession, legacy_build: SeededBuild
+) -> None:
+    result = await inspect_build_provenance(session, legacy_build.identity)
+
+    assert result.reason is BuildProvenanceReason.RUN_LINK_MISSING
+    assert result.lineage is not None
+    assert result.lineage.agent_run_id is None
+    assert result.lineage.historical_allowed_mode == AutonomyMode.LIVE
+    assert result.lineage.historical_commissioning_state is AgentCommissioningState.COMMISSIONED
 
 
 async def test_resolves_persisted_simulation_lineage(

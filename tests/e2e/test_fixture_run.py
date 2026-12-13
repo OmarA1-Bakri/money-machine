@@ -44,8 +44,10 @@ async def test_fixture_command_writes_verified_bundle(tmp_path: Path, test_datab
     from money_machine.persistence.tables import (
         AgentRun,
         Artifact,
+        Event,
         Job,
         ListingVersionArtifact,
+        NotionBuild,
         WorkflowRun,
     )
 
@@ -61,6 +63,33 @@ async def test_fixture_command_writes_verified_bundle(tmp_path: Path, test_datab
             ).one()
             assert workflow.completed_at is not None
             assert workflow.product_state == "DISCOVERED"
+            parent = (
+                await connection.execute(
+                    select(Job.id, AgentRun.id)
+                    .join(AgentRun, AgentRun.job_id == Job.id)
+                    .where(Job.workflow_id == ids["workflow_id"], Job.job_type == "ProductBuildJob")
+                )
+            ).one()
+            build = (
+                await connection.execute(
+                    select(NotionBuild.job_id, NotionBuild.agent_run_id).where(
+                        NotionBuild.product_id == ids["product_id"]
+                    )
+                )
+            ).one()
+            assert build == (parent[0], None)
+            handoff = (
+                await connection.execute(
+                    select(
+                        Event.aggregate_type, Event.aggregate_id, Event.agent_run_id, Event.payload
+                    ).where(Event.job_id == parent[0], Event.event_name == "BUILD_COMPLETED")
+                )
+            ).one()
+            assert handoff.aggregate_type == "products"
+            assert handoff.aggregate_id == UUID(ids["product_id"])
+            assert handoff.agent_run_id is None
+            assert handoff.payload["mode"] == "fixture"
+            assert handoff.payload["run_id"] == ids["run_id"]
             draft_jobs = (
                 (
                     await connection.execute(
