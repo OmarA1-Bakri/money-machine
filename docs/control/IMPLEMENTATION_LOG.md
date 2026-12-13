@@ -1,3 +1,7 @@
+## 2026-12-13 — Autonomous revenue evidence
+
+The [plan](../AUTONOMOUS_REVENUE_PLAN.md) follows the [Session 09](reviews/2026-12-13-session-09-prompt-integrity.md) and [Session 10](reviews/2026-12-13-session-10-prompt-integrity.md) corrective addenda. Only offline engineering is in scope. Session 07 remains open at revision 65.
+
 ## 2026-12-12 — Session 07 staging acceptance
 
 The [corrective addendum](reviews/2026-12-12-session-07-prompt-integrity.md) governs isolated fixture verification at baseline `1ee9f1f`. Session 07 remains open and the historical Notification create remains held.
