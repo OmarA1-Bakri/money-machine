@@ -38,6 +38,14 @@ from money_machine.domain.enums import AutonomyMode, DecisionType, JobStatus, Pr
 from money_machine.domain.events import EventName
 from money_machine.domain.models.portfolio import PortfolioDecision
 from money_machine.orchestration.transition_guard import require_successor_spawn
+from money_machine.orchestration.variant_successor import (
+    VariantSuccessorError,
+    completion_payload,
+    validate_publish_input,
+    variant_publish_input,
+    variant_publish_key,
+    variants_completed_key,
+)
 
 if TYPE_CHECKING:
     from money_machine.config.settings import WorkflowJobDefinition, WorkflowsConfig
@@ -965,6 +973,307 @@ class SuccessorFactory:
             )
         return (job_id,)
 
+    async def dispatch_variants_completed(
+        self,
+        *,
+        workflow_id: UUID | None,
+        parent_job_id: UUID | None,
+        aggregate_id: UUID,
+        aggregate_type: str,
+        payload: dict[str, object],
+        occurred_at: datetime,
+        evidence_root: Path | None,
+    ) -> tuple[UUID, ...]:
+        """Validate and stage one product-bound simulation ``VariantPublishJob``.
+
+        The candidate is a released A08 job whose run, build, manifest and spec are
+        re-read from their original evidence on every dispatch. Nothing is written
+        until the exact event, one PENDING successor and one satisfied dependency
+        have all been proven absent. An existing exact graph is replayed without
+        resetting a state the scheduler or worker has since promoted.
+        """
+        from money_machine.application.variant_build_dispatch import (
+            VariantBuildDispatchError,
+            verify_variant_build_completion,
+        )
+        from money_machine.persistence.tables import (
+            Event,
+            Job,
+            JobDependency,
+            Product,
+            WorkflowRun,
+        )
+
+        if (
+            workflow_id is None
+            or parent_job_id is None
+            or aggregate_type != "Job"
+            or aggregate_id != parent_job_id
+            or evidence_root is None
+        ):
+            raise VariantSuccessorError(
+                "variant completion requires its released A08 Job aggregate and evidence root"
+            )
+        if occurred_at.utcoffset() is None:
+            raise VariantSuccessorError("variant completion requires an aware release timestamp")
+
+        build_type = "VariantBuildJob"
+        publish_type = "VariantPublishJob"
+        mode = AutonomyMode.SIMULATION.value
+        build_def = _job_definition(build_type)
+        publish_def = _job_definition(publish_type)
+        if (
+            load_event_successor_map().get(EventName.VARIANTS_COMPLETED) != [publish_type]
+            or EventName.VARIANTS_COMPLETED not in build_def.admitted_events
+            or publish_type not in build_def.successor_job_types
+            or build_def.owner_agent_id != "A08"
+            or mode not in build_def.allowed_modes
+            or "BuildResult" not in build_def.output_contracts
+            or publish_def.owner_agent_id != "A08"
+            or mode not in publish_def.allowed_modes
+            or "AgentResult" not in publish_def.output_contracts
+            or publish_def.side_effect_class != "EXTERNAL_WRITE"
+            or publish_def.retry_class != "RECONCILE_FIRST"
+        ):
+            raise VariantSuccessorError(
+                "workflow configuration does not admit one simulation variant publication"
+            )
+
+        session = self.uow.session
+        parent = await session.get(Job, parent_job_id, populate_existing=True, with_for_update=True)
+        if (
+            parent is None
+            or parent.id != parent_job_id
+            or parent.workflow_id != workflow_id
+            or parent.job_type != build_type
+            or parent.owner_agent_id != build_def.owner_agent_id
+            or parent.status != JobStatus.SUCCEEDED
+            or parent.lease_owner is not None
+            or parent.lease_expires_at is not None
+            or parent.heartbeat_at is not None
+            or parent.object_type != "products"
+            or parent.allowed_mode != mode
+            or parent.success_contract != {"output_model": "BuildResult"}
+            or parent.side_effect_class != build_def.side_effect_class
+            or parent.retry_class != build_def.retry_class
+            or parent.updated_at != occurred_at
+        ):
+            raise VariantSuccessorError(
+                "variant completion requires one released simulation A08 job at its settlement time"
+            )
+        product = await session.get(
+            Product, parent.object_id, populate_existing=True, with_for_update=True
+        )
+        workflow = await session.get(WorkflowRun, workflow_id, populate_existing=True)
+        if (
+            product is None
+            or workflow is None
+            or product.id != parent.object_id
+            or product.workflow_id != workflow_id
+            or product.shop_id != workflow.shop_id
+        ):
+            raise VariantSuccessorError("variant completion requires its workflow and shop product")
+
+        try:
+            completion = await verify_variant_build_completion(
+                session,
+                job=parent,
+                payload=payload,
+                occurred_at=occurred_at,
+                evidence_root=evidence_root,
+            )
+        except VariantBuildDispatchError as error:
+            raise VariantSuccessorError(str(error)) from error
+        spec = completion.spec
+        if (
+            completion.job_id != parent.id
+            or spec.workflow_id != workflow_id
+            or spec.product_id != product.id
+        ):
+            raise VariantSuccessorError("variant completion disagrees with the locked product")
+        expected_payload = completion_payload(
+            agent_run_id=completion.agent_run_id,
+            build_result_id=completion.build_result_id,
+            artifact_id=completion.artifact_id,
+        )
+        if not strict_json_equal(payload, expected_payload):
+            raise VariantSuccessorError("variant completion requires its exact A08 payload")
+
+        successor_input = variant_publish_input(
+            spec=spec, parent_job_id=parent.id, payload=expected_payload
+        )
+        validate_publish_input(successor_input)
+        successor_id = self._derive_successor_job_id(
+            workflow_id=workflow_id, parent_job_id=parent.id, job_type=publish_type
+        )
+        successor = Job(
+            id=successor_id,
+            workflow_id=workflow_id,
+            job_type=publish_type,
+            object_type="products",
+            object_id=product.id,
+            owner_agent_id=publish_def.owner_agent_id,
+            status=JobStatus.PENDING.value,
+            input=successor_input,
+            success_contract={"output_model": "AgentResult"},
+            scheduled_at=occurred_at,
+            attempt=0,
+            max_attempts=3,
+            idempotency_key=variant_publish_key(workflow_id=workflow_id, parent_job_id=parent.id),
+            side_effect_class=publish_def.side_effect_class,
+            retry_class=publish_def.retry_class,
+            allowed_mode=mode,
+        )
+
+        # Legacy dispatch could identify completion by product or payload alone.
+        event_key = variants_completed_key(job_id=parent.id, workflow_id=workflow_id)
+        events = (
+            await session.scalars(
+                select(Event)
+                .where(
+                    or_(
+                        Event.dedupe_key == event_key,
+                        (Event.event_name == EventName.VARIANTS_COMPLETED)
+                        & or_(
+                            Event.job_id == parent.id,
+                            (Event.aggregate_type == "Job") & (Event.aggregate_id == parent.id),
+                            Event.agent_run_id == completion.agent_run_id,
+                            (Event.aggregate_type == "products")
+                            & (Event.aggregate_id == product.id),
+                            Event.payload["agent_run_id"].astext == str(completion.agent_run_id),
+                            Event.payload["build_result_id"].astext
+                            == str(completion.build_result_id),
+                            Event.payload["artifact_id"].astext == str(completion.artifact_id),
+                        ),
+                    )
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        saved_jobs = (
+            await session.scalars(
+                select(Job)
+                .where(
+                    or_(
+                        Job.id == successor.id,
+                        Job.idempotency_key == successor.idempotency_key,
+                        (Job.job_type == publish_type)
+                        & or_(
+                            Job.input["parent_job_id"].astext == str(parent.id),
+                            Job.input["agent_run_id"].astext == str(completion.agent_run_id),
+                            Job.input["build_result_id"].astext == str(completion.build_result_id),
+                            Job.input["artifact_id"].astext == str(completion.artifact_id),
+                            Job.input["spec_id"].astext == str(spec.spec_id),
+                            (Job.workflow_id == workflow_id)
+                            & Job.input["parent_job_id"].astext.is_(None),
+                        ),
+                    )
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        # A publication linked to the parent only by a durable dependency is still
+        # an alias. Count it whether or not that dependency is satisfied.
+        dependent = (
+            await session.scalars(
+                select(Job)
+                .join(JobDependency, JobDependency.job_id == Job.id)
+                .where(
+                    JobDependency.depends_on_job_id == parent.id,
+                    Job.job_type == publish_type,
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        dependencies = (
+            await session.scalars(
+                select(JobDependency)
+                .where(JobDependency.job_id == successor.id)
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+
+        if events or saved_jobs or dependent or dependencies:
+            if (
+                len(events) != 1
+                or len(saved_jobs) != 1
+                or len(dependent) != 1
+                or saved_jobs[0].id != successor.id
+            ):
+                raise VariantSuccessorError(
+                    "variant completion replay has conflicting or partial publication lineage"
+                )
+            (event,) = events
+            (saved,) = saved_jobs
+            stored_dependencies = (
+                await session.scalars(
+                    select(JobDependency)
+                    .where(JobDependency.job_id == saved.id)
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+            if (
+                event.event_name != EventName.VARIANTS_COMPLETED
+                or event.dedupe_key != event_key
+                or event.aggregate_type != "Job"
+                or event.aggregate_id != parent.id
+                or event.job_id != parent.id
+                or event.workflow_id != workflow_id
+                or event.agent_run_id != completion.agent_run_id
+                or event.occurred_at != occurred_at
+                or not strict_json_equal(event.payload, expected_payload)
+                or any(
+                    getattr(saved, field) != getattr(successor, field)
+                    for field in (
+                        "workflow_id",
+                        "job_type",
+                        "object_type",
+                        "object_id",
+                        "owner_agent_id",
+                        "success_contract",
+                        "scheduled_at",
+                        "max_attempts",
+                        "idempotency_key",
+                        "side_effect_class",
+                        "retry_class",
+                        "allowed_mode",
+                    )
+                )
+                or not strict_json_equal(saved.input, successor_input)
+                or len(stored_dependencies) != 1
+                or stored_dependencies[0].depends_on_job_id != parent.id
+                or stored_dependencies[0].satisfied_at != occurred_at
+                or dependent[0].id != saved.id
+            ):
+                raise VariantSuccessorError(
+                    "variant completion replay conflicts with the stored publication lineage"
+                )
+            return ()
+
+        async with session.begin_nested():
+            await self.uow.events.append(
+                event_name=EventName.VARIANTS_COMPLETED,
+                aggregate_type="Job",
+                aggregate_id=parent.id,
+                workflow_id=workflow_id,
+                job_id=parent.id,
+                agent_run_id=completion.agent_run_id,
+                payload=expected_payload,
+                dedupe_key=event_key,
+                occurred_at=occurred_at,
+            )
+            session.add(successor)
+            await session.flush()
+            session.add(
+                JobDependency(
+                    job_id=successor.id,
+                    depends_on_job_id=parent.id,
+                    satisfied_at=occurred_at,
+                )
+            )
+            await session.flush()
+        return (successor.id,)
+
     async def create_successors(
         self,
         *,
@@ -995,6 +1304,10 @@ class SuccessorFactory:
             raise BuildSettlementError("BUILD_COMPLETED requires validated event dispatch")
         if event_name in {EventName.BUILD_QA_PASSED, EventName.BUILD_QA_FAILED}:
             raise PrimaryQADispatchError("QA verdict requires validated event dispatch")
+        if event_name is EventName.VARIANTS_COMPLETED:
+            raise VariantSuccessorError("VARIANTS_COMPLETED requires validated event dispatch")
+        if event_name is EventName.VARIANT_LINKS_VERIFIED:
+            raise VariantSuccessorError("ScreenshotJob requires verified publication links")
         if occurred_at is None:
             occurred_at = datetime.now(UTC)
 
@@ -1010,6 +1323,8 @@ class SuccessorFactory:
             )
 
         successor_job_types = successor_map[event_key]
+        if "ScreenshotJob" in successor_job_types:
+            raise VariantSuccessorError("ScreenshotJob requires verified publication links")
         if {"VariantBuildJob", "BuildRepairJob"}.intersection(successor_job_types):
             raise PrimaryQADispatchError("QA successor requires validated event dispatch")
 
@@ -1216,6 +1531,10 @@ class SuccessorFactory:
 
         if job_type == "ProductBuildJob":
             raise BuildDispatchError("ProductBuildJob requires a verified dedupe PASS")
+        if job_type == "VariantPublishJob":
+            raise VariantSuccessorError("VariantPublishJob requires validated event dispatch")
+        if job_type == "ScreenshotJob":
+            raise VariantSuccessorError("ScreenshotJob requires verified publication links")
         job_def = _job_definition(job_type)
 
         # DraftListingJob is one row per product aggregate (D-0034).

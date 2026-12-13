@@ -9,8 +9,17 @@ from typing import Final
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from money_machine.agents.prompt_store import PromptStore
 from money_machine.persistence.seed import SEEDED_CONFIG_FILES, seed
 from money_machine.persistence.tables import AgentDefinition, ConfigReference, PromptVersion, Shop
+
+A08_RUNTIME_PROMPT: Final = (
+    "prompts/agents/A08/v1.md",
+    "agent://A08/system/v1",
+    1,
+    "cfccdb33269a8a2a21a88d2f80de2df64771edbb4c90446d00cad971bb2fff00",
+)
+"""The A08 v1 prompt identity and content hash the staged tree must seed."""
 
 A09_RUNTIME_PROMPT: Final = (
     "prompts/agents/A09/v1.md",
@@ -39,6 +48,7 @@ CANONICAL_PROMPT_INVENTORY: Final = (
         1,
         "7e29f988ebba034fa1e488d280c969a2a1105dcca2737767233951d47e37c0a0",
     ),
+    A08_RUNTIME_PROMPT,
     A09_RUNTIME_PROMPT,
     (
         "prompts/implementation/03_SESSION_00_DISCOVERY_AND_REPO_BOOTSTRAP.md",
@@ -162,12 +172,13 @@ async def prompt_inventory(session: AsyncSession) -> list[tuple[str, str, int, s
 
 def assert_canonical_prompt_inventory(observed: list[tuple[str, str, int, str]]) -> None:
     """Assert exactly the canonical prompt rows, once each, with no derived expectation."""
-    assert len(CANONICAL_PROMPT_INVENTORY) == 20
-    assert len(observed) == 20
-    assert len({source_path for source_path, _, _, _ in observed}) == 20
-    assert len({reference for _, reference, _, _ in observed}) == 20
-    assert len({digest for _, _, _, digest in observed}) == 20
+    assert len(CANONICAL_PROMPT_INVENTORY) == 21
+    assert len(observed) == 21
+    assert len({source_path for source_path, _, _, _ in observed}) == 21
+    assert len({reference for _, reference, _, _ in observed}) == 21
+    assert len({digest for _, _, _, digest in observed}) == 21
     assert set(observed) == set(CANONICAL_PROMPT_INVENTORY)
+    assert A08_RUNTIME_PROMPT in observed
     assert A09_RUNTIME_PROMPT in observed
 
 
@@ -180,7 +191,7 @@ async def test_seed_inserts_the_canonical_configuration(
 
     assert report.shops_created == 1
     assert report.agents_created == 16
-    assert report.prompt_versions_created == 20  # 16 session + A01/A02/A07/A09 runtime prompts
+    assert report.prompt_versions_created == 21  # 16 session + five runtime agent prompts
     assert report.config_references_created == len(SEEDED_CONFIG_FILES)
     assert report.changed
     assert_canonical_prompt_inventory(await prompt_inventory(session))
@@ -271,6 +282,31 @@ async def test_seed_records_the_a09_runtime_prompt_identity(
     assert (row.source_path, row.prompt_reference, row.version, row.sha256) == A09_RUNTIME_PROMPT
     actual = hashlib.sha256((repository_root / row.source_path).read_bytes()).hexdigest()
     assert row.sha256 == actual
+
+
+async def test_seed_records_the_a08_runtime_prompt_identity(
+    session: AsyncSession,
+    repository_root: Path,
+) -> None:
+    """A08 v1 is one row, loadable at its exact reference, version and content hash."""
+    await seed(session, repository_root=repository_root)
+
+    rows = (
+        (
+            await session.execute(
+                select(PromptVersion).where(PromptVersion.source_path == A08_RUNTIME_PROMPT[0])
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row.source_path, row.prompt_reference, row.version, row.sha256) == A08_RUNTIME_PROMPT
+    payload = (repository_root / row.source_path).read_bytes()
+    assert row.sha256 == hashlib.sha256(payload).hexdigest()
+    assert PromptStore(repository_root).load("A08", "v1", row.sha256) == payload.decode("utf-8")
 
 
 async def test_seed_never_writes_autonomy_or_rule_values(

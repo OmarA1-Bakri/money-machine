@@ -192,7 +192,7 @@ async def _verify_prompt(session: AsyncSession, run: t.AgentRun) -> None:
     except (AgentRegistryError, ValueError, OSError) as error:
         raise PrimaryQADispatchError("QA PASS requires the configured A09 prompt") from error
     saved = await AgentDefinitionRepository(session).by_agent_id(agent_id)
-    prompt = await PromptVersionRepository(session).by_reference(reference)
+    prompt = await PromptVersionRepository(session).by_reference(reference, populate_existing=True)
     if (
         saved is None
         or saved.id != run.agent_definition_id

@@ -131,8 +131,10 @@ class AgentRunner:
         supplies a lease fence and owns the terminal transaction. Other A07
         callers retain the runner's terminal commit. Caller-managed
         explicit/nested transactions are refused before executing or committing.
-        Leased simulation A09 stages its start and terminal run in the same
-        caller-owned transaction. Other agents retain their transaction behavior.
+        Leased simulation A09 and A08 stage their observed start and terminal run
+        in the same caller-owned transaction behind a required terminal fence;
+        their run rows record no model. Other agents retain their transaction
+        behavior.
         """
         logical_run_at = run_at or datetime.now(tz=UTC)
         definition = self.definition_for_job(job)
@@ -144,10 +146,20 @@ class AgentRunner:
             and job.input.get("mode") == AutonomyMode.SIMULATION
             and simulation_terminal_fence is not None
         )
+        leased_variant = (
+            not production
+            and definition.agent_id == "A08"
+            and job.job_type == "VariantBuildJob"
+            and job.input.get("mode") == AutonomyMode.SIMULATION
+            and simulation_terminal_fence is not None
+        )
+        leased = leased_qa or leased_variant
         if simulation_terminal_fence is not None and (
-            not leased_qa and (not durable_start or production or job.job_type != "ProductBuildJob")
+            not leased and (not durable_start or production or job.job_type != "ProductBuildJob")
         ):
-            raise AgentRegistryError("terminal settlement fence requires a simulation build or QA")
+            raise AgentRegistryError(
+                "terminal settlement fence requires a simulation build, QA or variant build"
+            )
         commit_terminal_run = durable_start and simulation_terminal_fence is None
         transaction = session.sync_session.get_transaction()
         if durable_start and (
@@ -196,11 +208,11 @@ class AgentRunner:
             prompt_reference=prompt_version.prompt_reference,
             prompt_sha256=prompt_version.sha256,
             run_number=await observer.next_run_number(job.job_id),
-            model=None if leased_qa else _provider_model_name(self._provider),
+            model=None if leased else _provider_model_name(self._provider),
             input_payload=dict(job.input),
         )
         observation_context.started_at = logical_run_at
-        if durable_start or leased_qa:
+        if durable_start or leased:
             if observer.uow.session is not session or not lease_owner:
                 raise AgentRegistryError(
                     "leased execution requires the owning job session and lease"
@@ -299,7 +311,7 @@ class AgentRunner:
             identity_error = "agent result must cite the run id assigned by AgentRunner"
         elif result.job_id != job.job_id:
             identity_error = "agent result job_id must match the job envelope"
-        elif (durable_start or leased_qa) and (
+        elif (durable_start or leased) and (
             result.agent_id != definition.agent_id
             or result.agent_definition_version != definition.contract_version
             or result.prompt_reference != prompt_version.prompt_reference

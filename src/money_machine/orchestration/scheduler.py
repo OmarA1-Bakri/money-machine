@@ -19,7 +19,7 @@ from uuid import UUID
 
 from sqlalchemy import select
 
-from money_machine.domain.enums import JobStatus
+from money_machine.domain.enums import JobStatus, RetryClass
 from money_machine.orchestration._foundation import uncommissioned_process
 from money_machine.orchestration.dependency_resolver import (
     DependencyResolutionError,
@@ -108,16 +108,15 @@ async def detect_stalled_jobs(
     stall_threshold: timedelta = DEFAULT_STALL_THRESHOLD,
     limit: int = 50,
 ) -> tuple[Job, ...]:
-    """Detect and transition stalled RUNNING jobs to JOB_STALLED → FAILED.
+    """Detect stalled RUNNING jobs and emit a JOB_STALLED event for each.
 
     A job is stalled if:
     - status = RUNNING
     - heartbeat_at is older than (now - stall_threshold)
-    - NOT already expired (lease_expires_at > now or NULL)
+    - lease_expires_at > now
 
-    Stalled jobs transition RUNNING → FAILED with a specific reason, then follow
-    the normal retry path (FAILED → READY or TERMINAL_FAILURE) based on retry class.
-    Emits JOB_STALLED event for each stalled job.
+    RECONCILE_FIRST jobs move to UNCERTAIN_EXTERNAL_EFFECT pending a fresh
+    reconciliation. Other jobs move to FAILED for the ordinary retry policy.
 
     Args:
         session: Active database session
@@ -148,21 +147,27 @@ async def detect_stalled_jobs(
         .order_by(Job.heartbeat_at)
         .limit(limit)
         .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
     )
 
     result = await session.execute(statement)
     stalled_jobs = tuple(result.scalars().all())
 
-    # Transition stalled jobs to FAILED using proper transition guard
-    # (They'll be retried by the next promote_due_jobs pass if budget remains)
     for job in stalled_jobs:
-        require_job_transition(JobStatus.RUNNING, JobStatus.FAILED)
+        # The stalled worker may have reached the provider before losing its lease.
+        # An earlier reconciliation cannot resolve the effect of this attempt.
+        requires_reconciliation = job.retry_class == RetryClass.RECONCILE_FIRST.value
+        next_status = (
+            JobStatus.UNCERTAIN_EXTERNAL_EFFECT if requires_reconciliation else JobStatus.FAILED
+        )
+        require_job_transition(JobStatus.RUNNING, next_status)
 
         # Capture heartbeat before clearing it for the event payload
         last_heartbeat_iso = job.heartbeat_at.isoformat() if job.heartbeat_at is not None else None
 
-        job.status = JobStatus.FAILED.value
-        job.attempt += 1  # Stall counts as a failed attempt
+        job.status = next_status.value
+        if job.attempt < job.max_attempts:
+            job.attempt += 1
         job.lease_owner = None
         job.lease_expires_at = None
         job.heartbeat_at = None

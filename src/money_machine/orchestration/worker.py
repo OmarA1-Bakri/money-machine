@@ -13,14 +13,16 @@ import os
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
+from uuid import UUID
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from money_machine.agents.base import AgentNotCommissionedError
 from money_machine.agents.implementations.simulated_product_build import SimulatedProductBuildAgent
 from money_machine.agents.implementations.simulated_qa_agent import SimulatedProductQAAgent
+from money_machine.agents.implementations.simulated_variant_agent import SimulatedVariantBuildAgent
 from money_machine.agents.registry import AgentRegistry
 from money_machine.agents.runtime import AgentRunner
 from money_machine.application.build_dispatch import BuildDispatchError, load_dispatched_build_spec
@@ -34,6 +36,14 @@ from money_machine.application.build_settlement import (
 from money_machine.application.build_spec import BuildSpecError
 from money_machine.application.primary_qa_input import load_primary_qa_input
 from money_machine.application.primary_qa_settlement import lock_qa_lease, stage_primary_qa
+from money_machine.application.variant_build_input import (
+    VariantBuildInputError,
+    load_variant_build_input,
+)
+from money_machine.application.variant_build_settlement import (
+    VariantBuildSettlementError,
+    stage_variant_build_settlement,
+)
 from money_machine.config.runtime import load_runtime_settings
 from money_machine.config.settings import AgentCommissioningState
 from money_machine.domain.enums import AgentRunStatus, AutonomyMode, JobStatus
@@ -60,6 +70,9 @@ from money_machine.persistence.unit_of_work import UnitOfWork, unit_of_work
 LOGGER: Final = logging.getLogger(__name__)
 LEASE_DURATION: Final = timedelta(minutes=5)
 CLAIM_POLL_INTERVAL: Final = timedelta(seconds=5)
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 
 def _check_commissioning_gates() -> bool:
@@ -266,6 +279,10 @@ async def _execute_job_with_runner(
     if job.job_type == "ProductQAJob":
         return await _execute_leased_primary_qa(
             runner, uow, job, worker_id, simulation_evidence_root
+        )
+    if job.job_type == "VariantBuildJob":
+        return await _execute_leased_simulation_variant(
+            runner, uow, job, worker_id, now, simulation_evidence_root
         )
 
     try:
@@ -648,6 +665,183 @@ async def _execute_leased_primary_qa(
         return None
 
 
+async def _lock_variant_lease(
+    session: AsyncSession, *, job_id: UUID, worker_id: str, attempt: int
+) -> Job:
+    """Refresh a claimed variant under its row lock before any run or settlement."""
+    job = await session.get(Job, job_id, populate_existing=True, with_for_update=True)
+    if (
+        job is None
+        or job.job_type != "VariantBuildJob"
+        or job.status != JobStatus.RUNNING
+        or not worker_id
+        or job.lease_owner != worker_id
+        or job.attempt != attempt
+        or job.lease_expires_at is None
+        or job.lease_expires_at <= datetime.now(UTC)
+    ):
+        raise VariantBuildSettlementError(
+            "simulation variant no longer holds its lease and attempt"
+        )
+    return job
+
+
+async def _execute_leased_simulation_variant(
+    runner: AgentRunner,
+    uow: UnitOfWork,
+    job: Job,
+    worker_id: str,
+    now: datetime,
+    evidence_root: Path | None,
+) -> AgentResult | None:
+    """Run one opted-in simulation A08 job and atomically queue its single publication.
+
+    The claim is already durable. The function re-reads the captured owner and attempt
+    under a row lock, loads the exact A07/A09 lineage, executes the simulated agent
+    behind a terminal lease fence, stages the variant settlement, releases the job and
+    dispatches exactly one completed event before its single commit. Any refusal or
+    dispatch failure rolls the whole transaction back to the durable claim.
+    """
+    job_id, attempt = job.id, job.attempt
+    session = uow.session
+    try:
+        job = await _lock_variant_lease(
+            session, job_id=job_id, worker_id=worker_id, attempt=attempt
+        )
+        try:
+            if (
+                job.allowed_mode != AutonomyMode.SIMULATION
+                or job.owner_agent_id != "A08"
+                or job.object_type != "products"
+            ):
+                raise VariantBuildInputError(
+                    "simulation variant requires canonical simulation A08 authority"
+                )
+            if evidence_root is None:
+                raise VariantBuildInputError("simulation variant execution is disabled")
+            source = await load_variant_build_input(session, job=job, evidence_root=evidence_root)
+            existing_run = await session.scalar(
+                select(AgentRun.id)
+                .where(
+                    AgentRun.job_id == job_id,
+                    or_(AgentRun.job_attempt == attempt, AgentRun.status == "RUNNING"),
+                )
+                .limit(1)
+            )
+            if existing_run is not None:
+                raise VariantBuildInputError("simulation variant already has an attempt")
+        except (VariantBuildInputError, VariantBuildSettlementError) as error:
+            claim = await _lock_variant_lease(
+                session, job_id=job_id, worker_id=worker_id, attempt=attempt
+            )
+            expires_at = claim.lease_expires_at
+            await release_lease(
+                session,
+                job_id=job_id,
+                worker_id=worker_id,
+                final_status=JobStatus.BLOCKED,
+                now=datetime.now(UTC),
+            )
+            if expires_at is None or expires_at <= datetime.now(UTC):
+                raise VariantBuildSettlementError(
+                    "simulation variant lease expired during refusal"
+                ) from error
+            await uow.commit()
+            LOGGER.warning("Simulation variant job %s refused: %s", job_id, error)
+            return None
+
+        async def fence_terminal_run() -> None:
+            current = await _lock_variant_lease(
+                session, job_id=job_id, worker_id=worker_id, attempt=attempt
+            )
+            # Serialize with product/spec writes, then prove the exact source bytes.
+            product = await session.get(Product, source.product_id, with_for_update=True)
+            if (
+                product is None
+                or await load_variant_build_input(session, job=current, evidence_root=evidence_root)
+                != source
+            ):
+                raise VariantBuildSettlementError(
+                    "simulation variant source changed during execution"
+                )
+
+        result, receipt = await runner.execute(
+            session,
+            job=_job_envelope(job),
+            agent=SimulatedVariantBuildAgent(
+                verified=source,
+                evidence_root=evidence_root,
+                allowed_mode=job.allowed_mode,
+            ),
+            production=False,
+            run_at=now,
+            lease_owner=worker_id,
+            simulation_terminal_fence=fence_terminal_run,
+        )
+        expires_at = job.lease_expires_at
+        payload: dict[str, object] | None = None
+        if result.status == AgentRunStatus.SUCCESS:
+            build = await stage_variant_build_settlement(
+                session,
+                job_id=job_id,
+                worker_id=worker_id,
+                attempt=attempt,
+                verified=source,
+                result=result,
+                receipt=receipt,
+                evidence_root=evidence_root,
+            )
+            payload = {
+                "mode": AutonomyMode.SIMULATION.value,
+                "agent_run_id": str(receipt.run_id),
+                "build_result_id": str(build.result_id),
+                "artifact_id": str(build.artifacts[0].artifact_id),
+            }
+            final_status = JobStatus.SUCCEEDED
+        else:
+            final_status = (
+                JobStatus.FAILED if result.status == AgentRunStatus.FAILURE else JobStatus.BLOCKED
+            )
+        settled_at = datetime.now(UTC)
+        await release_lease(
+            session,
+            job_id=job_id,
+            worker_id=worker_id,
+            final_status=final_status,
+            now=settled_at,
+        )
+        if payload is not None:
+            successors = await EventDispatcher(uow).dispatch(
+                event_name=EventName.VARIANTS_COMPLETED,
+                aggregate_type="Job",
+                aggregate_id=job_id,
+                workflow_id=job.workflow_id,
+                job_id=job_id,
+                payload=payload,
+                occurred_at=settled_at,
+                evidence_root=evidence_root,
+            )
+            if len(successors) != 1:
+                raise VariantBuildSettlementError(
+                    "simulation variant completion requires one pending publication"
+                )
+            LOGGER.debug("Staged publication %s for simulation variant %s", successors[0], job_id)
+        if expires_at is None or expires_at <= datetime.now(UTC):
+            raise VariantBuildSettlementError("simulation variant lease expired during settlement")
+        await uow.commit()
+        LOGGER.info(
+            "Settled simulation variant job %s and agent run %s as %s",
+            job_id,
+            receipt.run_id,
+            final_status.value,
+        )
+        return result
+    except Exception:
+        await uow.rollback()
+        LOGGER.exception("Simulation variant settlement refused for job %s", job_id)
+        return None
+
+
 async def _worker_loop() -> None:
     """Main worker loop: claim jobs, execute via AgentRunner, emit events, create successors.
 
@@ -685,17 +879,28 @@ async def _worker_loop() -> None:
 
             # Create a new session for each claim attempt
             async with unit_of_work(session_factory) as uow:
+                # Publication and screenshot jobs have no ordinary worker handler.
+                # Simulation variants require the opt-in that supplies evidence.
+                eligibility = Job.job_type.not_in(
+                    ("VariantPublishJob", "PublishListingJob", "ScreenshotJob")
+                )
+                if simulation_evidence_root is None:
+                    eligibility = and_(eligibility, Job.job_type != "VariantBuildJob")
+                else:
+                    eligibility = and_(
+                        eligibility,
+                        or_(
+                            Job.job_type != "VariantBuildJob",
+                            Job.allowed_mode == AutonomyMode.SIMULATION.value,
+                        ),
+                    )
                 # Claim one READY job
                 job = await claim_ready_job(
                     uow.session,
                     worker_id=worker_id,
                     now=now,
                     lease_duration=LEASE_DURATION,
-                    # Keep promoted simulation handoffs ready until A08 has a handler.
-                    eligibility=or_(
-                        Job.job_type != "VariantBuildJob",
-                        Job.allowed_mode != AutonomyMode.SIMULATION,
-                    ),
+                    eligibility=eligibility,
                 )
 
                 if job is None:
@@ -712,8 +917,8 @@ async def _worker_loop() -> None:
                     job.max_attempts,
                 )
 
-                if job.job_type == "ProductQAJob":
-                    # Keep the claim durable if the read-only settlement rolls back.
+                if job.job_type in {"ProductQAJob", "VariantBuildJob"}:
+                    # Keep the claim durable if a lease-fenced settlement rolls back.
                     await uow.commit()
 
                 await _execute_job_with_runner(

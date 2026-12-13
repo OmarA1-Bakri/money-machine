@@ -14,6 +14,7 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -22,7 +23,21 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from money_machine.config.runtime import DatabaseSettings
 from money_machine.domain.enums import JobStatus
+from money_machine.orchestration.engine import (
+    EngineError,
+    InvalidRetryError,
+    retry_failed_job,
+)
+from money_machine.orchestration.engine import (
+    reconcile_uncertain_effect as operator_reconcile,
+)
 from money_machine.orchestration.leases import claim_ready_job, reclaim_expired_leases
+from money_machine.orchestration.reconciliation import (
+    EffectState,
+    ReconciliationResult,
+    apply_reconciliation_result,
+    reconcile_uncertain_effect,
+)
 from money_machine.orchestration.workflows.publish_listing import (
     PublicationOutcomeUnknown,
     PublicationReconciliationConflict,
@@ -650,7 +665,9 @@ async def test_provider_remap_cannot_redirect_confirmation(
     assert restarted.readback_calls == 0
 
 
+@pytest.mark.parametrize("entry_point", ["operator-confirmed", "operator-absent", "query", "apply"])
 async def test_reclaimed_worker_cannot_finalize_and_new_owner_reconciles(
+    entry_point: str,
     session_factory: async_sessionmaker[AsyncSession],
     seeded: SeededPublication,
 ) -> None:
@@ -661,6 +678,7 @@ async def test_reclaimed_worker_cannot_finalize_and_new_owner_reconciles(
             session, worker_id="old-worker", now=NOW, lease_duration=lease_duration
         )
         assert job is not None and job.id == seeded.job_id
+        assert job.lease_expires_at == NOW + lease_duration
         job.attempt = 1
         await session.commit()
 
@@ -675,25 +693,71 @@ async def test_reclaimed_worker_cannot_finalize_and_new_owner_reconciles(
     try:
         await asyncio.wait_for(simulator.entered.wait(), timeout=5)
         async with session_factory() as session:
-            (job,) = await reclaim_expired_leases(session, now=reclaimed_at)
-            assert job.id == seeded.job_id and job.status == JobStatus.READY.value
+            reclaimed = await reclaim_expired_leases(session, now=reclaimed_at)
             await session.commit()
     finally:
         simulator.release.set()
     with pytest.raises(PublicationRefused, match="JOB_OWNERSHIP"):
         await asyncio.wait_for(pending, timeout=5)
+    assert [job.id for job in reclaimed] == [seeded.job_id]
 
     async with session_factory() as session:
+        job = await session.get(t.Job, seeded.job_id)
+        assert job is not None and job.status == JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value
+        assert job.attempt == 2
+        assert job.lease_owner is None and job.lease_expires_at is None and job.heartbeat_at is None
         attempts, receipts, record = await _rows(session, seeded.effect_key)
         assert [row.effect_state for row in attempts] == ["UNKNOWN"]
+        dispatch_attempt_id = attempts[0].id
         assert receipts == []
         assert record is not None and record.completed_at is None
-        job = await claim_ready_job(
+        reservation_id = record.id
+        if entry_point.startswith("operator-"):
+            state = entry_point.removeprefix("operator-").upper()
+            with pytest.raises(EngineError, match="canonical publication readback"):
+                await operator_reconcile(
+                    session,
+                    job_id=seeded.job_id,
+                    effect_state=state,
+                    provider_object_id=seeded.provider_listing_id if state == "CONFIRMED" else None,
+                    now=reclaimed_at,
+                )
+        elif entry_point == "query":
+            reconciler = AsyncMock()
+            reconciler.query_effect_state.return_value = (EffectState.ABSENT, None)
+            with pytest.raises(ValueError, match="canonical publication readback"):
+                await reconcile_uncertain_effect(
+                    session, job_id=seeded.job_id, reconciler=reconciler, now=reclaimed_at
+                )
+            reconciler.query_effect_state.assert_not_awaited()
+        else:
+            forged = ReconciliationResult(
+                effect_state=EffectState.CONFIRMED,
+                next_job_status=JobStatus.SUCCEEDED,
+                reconciliation_attempt=1,
+                provider_object_id=seeded.provider_listing_id,
+                reason="caller assertion",
+            )
+            with pytest.raises(ValueError, match="canonical publication readback"):
+                await apply_reconciliation_result(
+                    session, job_id=seeded.job_id, result=forged, now=reclaimed_at
+                )
+        with pytest.raises(InvalidRetryError):
+            await retry_failed_job(session, job_id=seeded.job_id, now=reclaimed_at)
+        attempts, receipts, record = await _rows(session, seeded.effect_key)
+        assert [(row.id, row.effect_state) for row in attempts] == [
+            (dispatch_attempt_id, "UNKNOWN")
+        ]
+        assert receipts == []
+        assert record is not None and record.id == reservation_id and record.completed_at is None
+        claimed = await claim_ready_job(
             session, worker_id="new-worker", now=reclaimed_at, lease_duration=lease_duration
         )
-        assert job is not None and job.id == seeded.job_id and job.attempt == 2
+        assert claimed is None
         await session.commit()
 
+    assert simulator.publish_calls == 1
+    assert simulator.readback_calls == 1
     async with session_factory() as session:
         with pytest.raises(PublicationRefused, match="JOB_OWNERSHIP"):
             await publish_listing_simulation(
@@ -703,23 +767,28 @@ async def test_reclaimed_worker_cannot_finalize_and_new_owner_reconciles(
                 now=reclaimed_at,
                 worker_id="old-worker",
             )
+        assert simulator.readback_calls == 1
         recovered = await publish_listing_simulation(
             session,
             job_id=seeded.job_id,
             simulator=simulator,
             now=reclaimed_at,
-            worker_id="new-worker",
+            worker_id=None,
         )
     assert not recovered.executed and recovered.replayed
     assert simulator.publish_calls == 1
+    assert simulator.readback_calls == 2
     async with session_factory() as session:
         job = await session.get(t.Job, seeded.job_id)
         assert job is not None and job.status == JobStatus.SUCCEEDED.value
+        assert job.attempt == 2
         assert job.lease_owner is None and job.lease_expires_at is None and job.heartbeat_at is None
         attempts, receipts, record = await _rows(session, seeded.effect_key)
         assert [row.effect_state for row in attempts] == ["UNKNOWN", "CONFIRMED"]
+        assert attempts[0].id == dispatch_attempt_id
         assert len(receipts) == 1 and receipts[0].id == recovered.receipt_id
-        assert record is not None and record.completed_at is not None
+        assert record is not None and record.id == reservation_id
+        assert record.completed_at is not None
 
 
 @pytest.mark.parametrize("mode", ["live", "draft"])

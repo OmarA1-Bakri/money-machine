@@ -10,9 +10,23 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from money_machine.domain.enums import JobStatus
+from money_machine.domain.enums import JobStatus, RetryClass, SideEffectClass
+from money_machine.domain.events import EventName
+from money_machine.orchestration.engine import InvalidRetryError, retry_failed_job
+from money_machine.orchestration.idempotency import (
+    get_latest_effect_attempt,
+    record_effect_attempt,
+    reserve_idempotency_key,
+)
+from money_machine.orchestration.leases import claim_ready_job
+from money_machine.orchestration.reconciliation import (
+    EffectState,
+    apply_reconciliation_result,
+    reconcile_uncertain_effect,
+)
 from money_machine.orchestration.scheduler import (
     DEFAULT_STALL_THRESHOLD,
     detect_stalled_jobs,
@@ -21,11 +35,13 @@ from money_machine.orchestration.scheduler import (
     schedule_maturity_timer,
 )
 from money_machine.persistence.tables import (
+    Event,
     Job,
     JobDependency,
     Shop,
     WorkflowRun,
 )
+from tests.fakes.fake_reconciler import FakeReconciler
 
 # Deterministic UUIDs for reproducible tests (no uuid4)
 SHOP_ID_1 = UUID("50000000-0000-0000-0000-000000000001")
@@ -272,11 +288,6 @@ async def test_detect_stalled_jobs(session: AsyncSession):
     assert stalled_jobs[0].attempt == 2  # Incremented
 
     # Assert JOB_STALLED event was emitted
-    from sqlalchemy import select
-
-    from money_machine.domain.events import EventName
-    from money_machine.persistence.tables import Event
-
     event_query = select(Event).where(
         Event.event_name == EventName.JOB_STALLED.value,
         Event.job_id == stalled_id,
@@ -287,6 +298,150 @@ async def test_detect_stalled_jobs(session: AsyncSession):
     assert len(events) == 1, "JOB_STALLED event must be emitted for stalled job"
     assert events[0].job_id == stalled_id
     assert events[0].event_name == EventName.JOB_STALLED.value
+
+
+@pytest.mark.parametrize(
+    ("historical_state", "attempt", "expected_attempt"),
+    [("ABSENT", 1, 2), ("CONFIRMED", 1, 2), ("ABSENT", 4, 4)],
+)
+@pytest.mark.asyncio
+async def test_stalled_external_job_requires_fresh_reconciliation(
+    session_factory: async_sessionmaker[AsyncSession],
+    historical_state: str,
+    attempt: int,
+    expected_attempt: int,
+) -> None:
+    now = datetime(2026, 9, 19, tzinfo=UTC)
+    heartbeat_at = now - DEFAULT_STALL_THRESHOLD
+    stall_at = now + timedelta(microseconds=1)
+    reconcile_at = stall_at + timedelta(seconds=1)
+    job_id = JOB_ID_3
+    key = f"test_key_{job_id}"
+    operation = "etsy.create_draft"
+    side_effect = SideEffectClass.EXTERNAL_WRITE
+
+    async with session_factory.begin() as session:
+        session.add(
+            Shop(
+                id=SHOP_ID_1,
+                name="test-shop",
+                connection_state="UNCONNECTED",
+                timezone="UTC",
+            )
+        )
+        session.add(
+            WorkflowRun(
+                id=WORKFLOW_ID_1,
+                shop_id=SHOP_ID_1,
+                workflow_type="test_workflow",
+                workflow_version=1,
+                product_state="DISCOVERED",
+                started_at=heartbeat_at,
+            )
+        )
+        await session.flush()
+        session.add(
+            Job(
+                id=job_id,
+                idempotency_key=key,
+                workflow_id=WORKFLOW_ID_1,
+                job_type="DraftListingJob",
+                object_type="workflow_runs",
+                object_id=WORKFLOW_ID_1,
+                status=JobStatus.RUNNING.value,
+                scheduled_at=heartbeat_at,
+                lease_owner="stalled-worker",
+                lease_expires_at=now + timedelta(minutes=5),
+                heartbeat_at=heartbeat_at,
+                owner_agent_id="A01",
+                side_effect_class=side_effect.value,
+                retry_class=RetryClass.RECONCILE_FIRST.value,
+                allowed_mode="simulation",
+                attempt=attempt,
+                max_attempts=4,
+            )
+        )
+        await session.flush()
+        await reserve_idempotency_key(
+            session,
+            idempotency_key=key,
+            job_id=job_id,
+            operation=operation,
+            side_effect_class=side_effect,
+            now=heartbeat_at,
+        )
+        await record_effect_attempt(
+            session,
+            idempotency_key=key,
+            job_id=job_id,
+            agent_run_id=None,
+            provider="etsy",
+            operation=operation,
+            effect_state=historical_state,
+            provider_object_id="historical-listing" if historical_state == "CONFIRMED" else None,
+            reconciliation_attempt=1,
+            now=heartbeat_at,
+        )
+
+    async with session_factory.begin() as session:
+        assert await detect_stalled_jobs(session, now=now) == ()
+        stalled = await detect_stalled_jobs(session, now=stall_at)
+        assert [job.id for job in stalled] == [job_id]
+
+    async with session_factory.begin() as session:
+        with pytest.raises(InvalidRetryError, match=JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value):
+            await retry_failed_job(session, job_id=job_id, now=stall_at)
+        persisted = await session.get(Job, job_id)
+        assert persisted is not None
+        assert persisted.status == JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value
+        assert persisted.attempt == expected_attempt
+        assert persisted.lease_owner is None
+        assert persisted.lease_expires_at is None
+        assert persisted.heartbeat_at is None
+        assert persisted.updated_at == stall_at
+        assert await detect_stalled_jobs(session, now=reconcile_at) == ()
+        assert (
+            await claim_ready_job(
+                session,
+                worker_id="next-worker",
+                now=reconcile_at,
+                lease_duration=timedelta(minutes=1),
+            )
+            is None
+        )
+        event = (
+            await session.scalars(
+                select(Event).where(
+                    Event.job_id == job_id, Event.event_name == EventName.JOB_STALLED.value
+                )
+            )
+        ).one()
+        assert event.occurred_at == stall_at
+        assert datetime.fromisoformat(event.payload["last_heartbeat_at"]) == heartbeat_at
+        assert event.payload["stall_threshold_seconds"] == DEFAULT_STALL_THRESHOLD.total_seconds()
+
+        result = await reconcile_uncertain_effect(
+            session,
+            job_id=job_id,
+            reconciler=FakeReconciler(
+                effect_state=EffectState.CONFIRMED, provider_object_id="fresh-listing"
+            ),
+            max_reconciliation_attempts=3,
+            now=reconcile_at,
+        )
+        await apply_reconciliation_result(session, job_id=job_id, result=result, now=reconcile_at)
+
+    async with session_factory() as session:
+        resolved = await session.get(Job, job_id)
+        assert resolved is not None
+        assert resolved.status == JobStatus.SUCCEEDED.value
+        assert resolved.attempt == expected_attempt
+        fresh = await get_latest_effect_attempt(session, idempotency_key=key)
+        assert fresh is not None
+        assert fresh.reconciliation_attempt == 2
+        assert fresh.effect_state == "CONFIRMED"
+        assert fresh.provider_object_id == "fresh-listing"
+        assert fresh.observed_at == reconcile_at
 
 
 @pytest.mark.asyncio
