@@ -88,8 +88,15 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Refuse to discard stamped start evidence, then remove the guard with the column."""
-    if op.get_bind().scalar(
+    """Refuse to discard stamped start evidence, then remove the guard with the column.
+
+    The table lock is taken before the evidence query and held until this migration
+    transaction ends, so a concurrent start cannot commit evidence between the check
+    and the column drop.
+    """
+    bind = op.get_bind()
+    bind.execute(sa.text("LOCK TABLE agent_runs IN ACCESS EXCLUSIVE MODE"))
+    if bind.scalar(
         sa.text("SELECT EXISTS (SELECT 1 FROM agent_runs WHERE execution_context IS NOT NULL)")
     ):
         raise RuntimeError("cannot downgrade while agent runs retain start evidence")

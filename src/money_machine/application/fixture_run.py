@@ -15,7 +15,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 import yaml
 from pydantic import TypeAdapter
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from money_machine.agents.base import AgentContext
 from money_machine.agents.contracts.product_strategy import (
@@ -24,9 +24,40 @@ from money_machine.agents.contracts.product_strategy import (
 )
 from money_machine.agents.implementations.market_research import MarketResearchAgent
 from money_machine.agents.implementations.merchandising import merchandise
+from money_machine.agents.implementations.notion_dashboard import parse_dashboard_checkpoint
+from money_machine.agents.implementations.notion_hubs import parse_identity_hubs_checkpoint
+from money_machine.agents.implementations.notion_notifications import parse_notification_checkpoint
+from money_machine.agents.implementations.notion_product_builder import (
+    BUILD_PHASES,
+    PRODUCT_ID_PROPERTY,
+    find_spec_page,
+    parse_checkpoint,
+    require_same_spec,
+    require_workspace_id,
+)
+from money_machine.agents.implementations.notion_progress import load_payload
+from money_machine.agents.implementations.notion_shared_databases import (
+    parse_shared_databases_checkpoint,
+)
+from money_machine.agents.implementations.notion_variants import (
+    _validate_earlier_phases,  # pyright: ignore[reportPrivateUsage]
+    load_variant_checkpoint,
+)
 from money_machine.agents.implementations.product_strategy import A05ProductStrategy
 from money_machine.agents.registry import AgentRegistry
-from money_machine.application.fixture_product import ROOT, build_product, merchandising_request
+from money_machine.application.build_spec import (
+    BuildSpecError,
+    load_build_spec,
+    product_spec_record,
+    validate_build_spec_prices,
+)
+from money_machine.application.fixture_product import (
+    ROOT,
+    _require_phase_one_snapshot,  # pyright: ignore[reportPrivateUsage]
+    build_product,
+    merchandising_request,
+)
+from money_machine.application.fixture_provider import durable_probe
 from money_machine.assets.draft_listing_successor import create_ready_draft_listing_job
 from money_machine.assets.etsy_draft import DraftEvidence
 from money_machine.assets.etsy_preflight import (
@@ -55,6 +86,80 @@ from money_machine.persistence import tables as t
 from money_machine.persistence.database import create_session_factory
 from money_machine.persistence.seed import seed
 from money_machine.persistence.unit_of_work import UnitOfWork
+
+SIMULATION_EXECUTION_KIND = "deterministic_fixture_library"
+RAW_PRODUCT_SPEC_IDENTITY = "raw_product_spec_identity"
+STRATEGY_WRAPPER_KEYS = frozenset({"execution_kind", "prompt_used", RAW_PRODUCT_SPEC_IDENTITY})
+
+
+def _raw_spec_provenance(value: Any) -> dict[str, str]:
+    """Validate the explicit record of the ids A05 generated before fixture remapping."""
+    if not isinstance(value, dict) or set(value) != {"spec_id", "product_id"}:
+        raise BuildSpecError("fixture strategy output raw identity is malformed")
+    try:
+        spec_id = UUID(str(value["spec_id"]))
+        product_id = UUID(str(value["product_id"]))
+    except (TypeError, ValueError):
+        raise BuildSpecError("fixture strategy output raw identity is malformed") from None
+    return {"spec_id": str(spec_id), "product_id": str(product_id)}
+
+
+def bind_strategy_output(
+    output: Any,
+    *,
+    spec: ProductSpec,
+    job_id: UUID,
+    run_id: UUID,
+    workflow_id: UUID,
+    research_run_id: UUID,
+) -> dict[str, Any]:
+    """Bind the persisted A05 result to the canonical generated spec and product.
+
+    The fixture replaces only the two ids A05 generates locally. The original ids
+    remain in an explicit provenance field, while any other disagreement with the
+    pinned spec is refused instead of partially rewritten.
+    """
+    if not isinstance(output, dict):
+        raise BuildSpecError("fixture strategy output is malformed")
+    payload = {key: value for key, value in output.items() if key not in STRATEGY_WRAPPER_KEYS}
+    try:
+        result = ProductStrategyResult.model_validate_json(json.dumps(payload))
+    except ValueError:
+        raise BuildSpecError("fixture strategy output is malformed") from None
+    if (result.agent_run_id, result.job_id, result.workflow_id, result.research_run_id) != (
+        run_id,
+        job_id,
+        workflow_id,
+        research_run_id,
+    ):
+        raise BuildSpecError("fixture strategy output disagrees with the canonical run identity")
+    raw_spec = result.product_spec
+    if raw_spec is None:
+        raise BuildSpecError("fixture strategy output has no product spec")
+    stored_provenance = output.get(RAW_PRODUCT_SPEC_IDENTITY)
+    provenance: dict[str, str] | None
+    if raw_spec == spec:
+        provenance = (
+            _raw_spec_provenance(stored_provenance) if stored_provenance is not None else None
+        )
+    else:
+        remapped = raw_spec.model_copy(
+            update={"spec_id": spec.spec_id, "product_id": spec.product_id}
+        )
+        if remapped != spec:
+            raise BuildSpecError("fixture strategy output disagrees with the saved build spec")
+        provenance = {
+            "spec_id": str(raw_spec.spec_id),
+            "product_id": str(raw_spec.product_id),
+        }
+        if stored_provenance is not None and _raw_spec_provenance(stored_provenance) != provenance:
+            raise BuildSpecError("fixture strategy output raw identity is ambiguous")
+    canonical = result.model_copy(update={"product_spec": spec}).model_dump(mode="json")
+    canonical["execution_kind"] = SIMULATION_EXECUTION_KIND
+    canonical["prompt_used"] = False
+    if provenance is not None:
+        canonical[RAW_PRODUCT_SPEC_IDENTITY] = provenance
+    return canonical
 
 
 class FixtureDraftTransport:
@@ -392,6 +497,92 @@ class FixtureRun:
         if {row.id: (row.artifact_id, row.role, row.ordinal) for row in actual} != expected:
             raise ValueError("listing has unexpected artifact membership")
 
+    async def load_strategy_spec(self, session: AsyncSession) -> ProductSpec:
+        spec = await load_build_spec(
+            session,
+            spec_id=self.key("spec"),
+            product_id=self.key("product"),
+            workflow_id=self.key("workflow"),
+            version=1,
+        )
+        job_id = self.key("ProductStrategyJob")
+        run_id = self.key("ProductStrategyJob:run")
+        if (spec.producing_job_id, spec.producing_agent_run_id) != (job_id, run_id):
+            raise BuildSpecError("stored build spec disagrees with fixture strategy identity")
+        path = self.directory / "product-spec.json"
+        if path.exists():
+            try:
+                snapshot = json.loads(path.read_bytes())
+            except ValueError:
+                raise BuildSpecError("fixture spec snapshot is malformed") from None
+            if json.dumps(snapshot, sort_keys=True) != json.dumps(
+                spec.model_dump(mode="json"), sort_keys=True
+            ):
+                raise BuildSpecError("fixture spec snapshot disagrees with the saved build spec")
+        return spec
+
+    async def _preflight_build(self, session: AsyncSession, *, bound: bool) -> None:
+        """Check prior build ownership before creating a binding, seeding or replaying jobs."""
+        spec_path = self.directory / "product-spec.json"
+        checkpoint = self.directory / "build-checkpoint.json"
+        snapshot = self.directory / "fixture-notion.json"
+        if not any(path.exists() for path in (spec_path, checkpoint, snapshot)):
+            return
+        product = await session.get(t.Product, self.key("product"))
+        if product is None:
+            raise BuildSpecError("fixture build snapshot has no saved product")
+        if not bound:
+            raise BuildSpecError("fixture build has no database binding")
+        spec = await self.load_strategy_spec(session)
+        if (product.workflow_id, product.producing_job_id) != (
+            spec.workflow_id,
+            spec.producing_job_id,
+        ):
+            raise BuildSpecError("fixture product disagrees with the saved build spec")
+        if not checkpoint.exists() and not snapshot.exists():
+            return
+        if not spec_path.exists():
+            raise BuildSpecError("fixture build has no canonical ProductSpec binding")
+        probe = durable_probe(snapshot, require_existing=True)
+        payload = load_payload(checkpoint, allow_unrecoverable=True).payload
+        if payload is None:
+            _require_phase_one_snapshot(spec, probe)
+            return
+        names = payload.get("checkpoint_names")
+        if names == list(BUILD_PHASES):
+            built, created = load_variant_checkpoint(checkpoint)
+            require_same_spec(built, spec)
+            _validate_earlier_phases(probe, built, spec, created)
+            return
+        # A subsequent phase may already have written objects before its checkpoint.
+        # Check the primary page without imposing phase one's empty workspace here.
+        parsers = (
+            parse_checkpoint,
+            parse_shared_databases_checkpoint,
+            parse_dashboard_checkpoint,
+            parse_identity_hubs_checkpoint,
+            parse_notification_checkpoint,
+        )
+        for count, parse in enumerate(parsers, start=1):
+            if names == list(BUILD_PHASES[:count]):
+                built = parse(payload)
+                break
+        else:
+            raise BuildSpecError("fixture build has an unknown checkpoint phase")
+        require_same_spec(built, spec)
+        page = find_spec_page(probe, str(spec.spec_id))
+        if (
+            page is None
+            or page.id != built.page_id
+            or page.parent_type != "workspace"
+            or page.parent_id != built.workspace_id
+            or built.workspace_id != require_workspace_id(probe)
+            or page.properties.get(PRODUCT_ID_PROPERTY) != str(spec.product_id)
+            or page.title != spec.title
+            or page.is_published is not False
+        ):
+            raise BuildSpecError("fixture snapshot disagrees with the saved checkpoint")
+
     async def execute(self, url):
         engine = create_async_engine(url)
         factory = create_session_factory(engine)
@@ -401,16 +592,23 @@ class FixtureRun:
                     await session.execute(text("SELECT current_database()"))
                 ).scalar_one()
                 binding_path = self.directory / "database-binding.json"
-                if (
-                    binding_path.exists()
-                    and json.loads(binding_path.read_text())["database_name"] != database_name
-                ):
-                    raise ValueError("fixture evidence belongs to another database")
-                if not binding_path.exists() and (self.directory / "research.json").exists():
+                bound = binding_path.exists()
+                if bound:
+                    binding = json.loads(binding_path.read_text())
+                    if not isinstance(binding, dict) or binding.get("database_name") != (
+                        database_name
+                    ):
+                        raise ValueError("fixture evidence belongs to another database")
+                elif (self.directory / "research.json").exists():
                     raise ValueError("unbound prior evidence must be preserved and reconciled")
-                write_json(binding_path, {"database_name": database_name})
+                await self._preflight_build(session, bound=bound)
+                if not bound:
+                    write_json(binding_path, {"database_name": database_name})
                 existing = await session.get(t.ListingVersion, self.key("listing-version"))
                 if existing is not None:
+                    spec = await self.load_strategy_spec(session)
+                    if (existing.spec_id, existing.product_id) != (spec.spec_id, spec.product_id):
+                        raise BuildSpecError("fixture listing disagrees with the saved build spec")
                     rows = verify_bundle(self.directory)
                     for row in rows:
                         artifact = await session.get(t.Artifact, UUID(row["artifact_id"]))
@@ -423,7 +621,11 @@ class FixtureRun:
                     product = await session.get(t.Product, self.key("product"))
                     if product is None:
                         raise ValueError("persisted listing has no fixture product")
-                    await self.bind_listing_artifacts(session, rows)
+                    if (product.workflow_id, product.producing_job_id) != (
+                        spec.workflow_id,
+                        spec.producing_job_id,
+                    ):
+                        raise BuildSpecError("fixture product disagrees with the saved build spec")
                     workflow = await session.get(t.WorkflowRun, self.key("workflow"))
                     if workflow is None:
                         raise ValueError("persisted listing has no fixture workflow")
@@ -443,11 +645,19 @@ class FixtureRun:
                         != strategy_run.prompt_sha256
                     ):
                         raise ValueError("fixture strategy source provenance disagrees")
-                    strategy_run.output = {
-                        **strategy_run.output,
-                        "execution_kind": "deterministic_fixture_library",
-                        "prompt_used": False,
-                    }
+                    if spec.research_run_id is None:
+                        raise BuildSpecError("stored build spec has no fixture research identity")
+                    # Every read-only check above runs before the first orphan mutation.
+                    canonical_output = bind_strategy_output(
+                        strategy_run.output,
+                        spec=spec,
+                        job_id=self.key("ProductStrategyJob"),
+                        run_id=strategy_run.id,
+                        workflow_id=workflow.id,
+                        research_run_id=spec.research_run_id,
+                    )
+                    await self.bind_listing_artifacts(session, rows)
+                    strategy_run.output = canonical_output
                     self.shop_id = product.shop_id
                     if workflow.completed_at is None:
                         await self.finish_delivery(session, workflow, existing, rows, assets)
@@ -534,9 +744,12 @@ class FixtureRun:
                     success_contract=SuccessContract(output_model="ProductStrategyResult"),
                 )
                 spec_path = self.directory / "product-spec.json"
-                if spec_path.exists():
-                    spec = ProductSpec.model_validate_json(spec_path.read_text())
-                else:
+                product = await session.get(t.Product, self.key("product"))
+                generated: ProductSpec | None = None
+                canonical_output: dict[str, Any] | None = None
+                if product is None:
+                    if spec_path.exists():
+                        raise BuildSpecError("fixture spec snapshot has no saved product")
                     context = AgentContext(
                         envelope,
                         definition,
@@ -556,57 +769,71 @@ class FixtureRun:
                         raise ValueError("strategy rejected research candidates")
                     # Preserve actual generated concept/prices/hubs/evidence; stable local identity
                     # names this run's first concept. No disconnected fixture ProductSpec.
-                    spec = strategy.product_spec.model_copy(
+                    generated_spec = strategy.product_spec.model_copy(
                         update={"spec_id": self.key("spec"), "product_id": self.key("product")}
                     )
-                    write_json(spec_path, spec.model_dump(mode="json"))
-                    strategy_run.output = {
-                        **result.output,
-                        "execution_kind": "deterministic_fixture_library",
-                        "prompt_used": False,
-                    }
-                product = await session.get(t.Product, spec.product_id)
-                if product is None:
+                    generated = generated_spec
+                    if (
+                        generated_spec.version,
+                        generated_spec.workflow_id,
+                        generated_spec.producing_job_id,
+                        generated_spec.producing_agent_run_id,
+                        generated_spec.research_run_id,
+                    ) != (
+                        1,
+                        workflow.id,
+                        strategy_job.id,
+                        strategy_run.id,
+                        report.research_run_id,
+                    ):
+                        raise BuildSpecError(
+                            "fixture strategy output disagrees with the canonical run identity"
+                        )
+                    validate_build_spec_prices(generated_spec)
+                    canonical_output = bind_strategy_output(
+                        result.output,
+                        spec=generated_spec,
+                        job_id=strategy_job.id,
+                        run_id=strategy_run.id,
+                        workflow_id=workflow.id,
+                        research_run_id=report.research_run_id,
+                    )
                     session.add(
                         t.Product(
-                            id=spec.product_id,
+                            id=generated_spec.product_id,
                             shop_id=shop.id,
                             workflow_id=workflow.id,
                             producing_job_id=strategy_job.id,
-                            identity=spec.identity,
-                            base_category=spec.base_category,
-                            working_title=spec.title,
+                            identity=generated_spec.identity,
+                            base_category=generated_spec.base_category,
+                            working_title=generated_spec.title,
                             created_at=self.when,
                         )
                     )
                     await session.flush()
-                    session.add(
-                        t.ProductSpec(
-                            id=spec.spec_id,
-                            product_id=spec.product_id,
-                            workflow_id=workflow.id,
-                            version=1,
-                            producing_job_id=strategy_job.id,
-                            producing_agent_run_id=strategy_run.id,
-                            research_run_id=report.research_run_id,
-                            identity=spec.identity,
-                            base_category=spec.base_category,
-                            buyer_problem=spec.buyer_problem,
-                            title=spec.title,
-                            tier=spec.tier,
-                            real_price=spec.real_price,
-                            anchor_price=spec.anchor_price,
-                            currency=spec.currency,
-                            hubs=[hub.model_dump() for hub in spec.hubs],
-                            colour_variants=list(spec.colour_variants),
-                            features=[spec.flagship_feature],
-                            experiment_plan=spec.experiment_hypothesis,
-                            concept_fingerprint=spec.concept_fingerprint,
-                            rule_version=spec.rule_version,
-                            created_at=self.when,
-                        )
-                    )
+                    session.add(product_spec_record(generated_spec))
                     await session.flush()
+                spec = await self.load_strategy_spec(session)
+                if generated is not None and spec != generated:
+                    raise BuildSpecError("stored build spec disagrees with the generated spec")
+                if spec.research_run_id != report.research_run_id:
+                    raise BuildSpecError("stored build spec disagrees with fixture research")
+                if workflow.completed_at is not None:
+                    raise BuildSpecError(
+                        "fixture workflow is past phase one but has no saved listing"
+                    )
+                if canonical_output is None:
+                    if spec.research_run_id is None:
+                        raise BuildSpecError("stored build spec has no fixture research identity")
+                    canonical_output = bind_strategy_output(
+                        strategy_run.output,
+                        spec=spec,
+                        job_id=strategy_job.id,
+                        run_id=strategy_run.id,
+                        workflow_id=workflow.id,
+                        research_run_id=spec.research_run_id,
+                    )
+                strategy_run.output = canonical_output
                 strategy_job.status = "SUCCEEDED"
                 self.receipt(
                     "shortlist_score_spec",
@@ -615,6 +842,8 @@ class FixtureRun:
                     strategy_job,
                 )
                 await session.commit()
+                if not spec_path.exists():
+                    write_json(spec_path, spec.model_dump(mode="json"))
                 build_job = await self.job(session, "ProductBuildJob", "A07")
                 await session.commit()
                 probe, built = await build_product(

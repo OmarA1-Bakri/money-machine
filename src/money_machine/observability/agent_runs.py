@@ -156,8 +156,14 @@ class AgentRunObserver:
         definition locks, so a logical ``run_at`` cannot backdate the durable record.
         ``production`` is only the requested mode: whether commissioning checks were
         applied is derived here by executing the real gate, never supplied by the caller.
-        A failing gate raises before any run row is staged.
+        A failing gate raises before any run row is staged. A production A07 start without
+        a registry definition is refused because the gate could not run and no execution
+        evidence could be stamped.
         """
+        if production and context.correlation.agent_id == "A07" and registry_definition is None:
+            raise ValueError(
+                "production A07 start requires a registry definition for execution evidence"
+            )
         session = self.uow.session
         await self.uow.flush()
         job = await session.scalar(

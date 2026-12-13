@@ -195,7 +195,7 @@ def test_migrations_follow_the_reviewed_single_root_chain() -> None:
     """The addenda extend the canonical root without a second schema."""
     revisions = sorted(path for path in MIGRATIONS.glob("*.py"))
 
-    assert len(revisions) == 5
+    assert len(revisions) == 6
 
     # Canonical (root) migration
     canonical = next(r for r in revisions if "9f46f3152a68" in r.name)
@@ -252,6 +252,14 @@ def test_migrations_follow_the_reviewed_single_root_chain() -> None:
         assert terminal not in execution_body
     assert "execution_context IS NOT NULL" in execution_body
     assert "cannot downgrade while agent runs retain start evidence" in execution_body
+
+    build_spec = next(r for r in revisions if "e5f6a7b8c9d0" in r.name)
+    build_spec_body = build_spec.read_text(encoding="utf-8")
+    assert 'down_revision = "d4e5f6a7b8c9"' in build_spec_body
+    assert "op.create_table" not in build_spec_body
+    assert "op.drop_table" not in build_spec_body
+    payload = Base.metadata.tables["product_specs"].c.build_spec
+    assert payload.nullable and payload.default is None and payload.server_default is None
 
 
 @pytest.mark.parametrize(

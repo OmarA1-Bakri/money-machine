@@ -9,11 +9,25 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from money_machine.agents.implementations.notion_product_builder import (
+    PRODUCT_ID_PROPERTY,
+    SPEC_ID_PROPERTY,
+    require_workspace_id,
+)
+from money_machine.agents.implementations.notion_progress import ProductBuildError
 from money_machine.assets.fixture_bundle import write_json
+from money_machine.domain.models.product_spec import ProductSpec
 from money_machine.integrations.notion import domain
 from money_machine.integrations.notion.fixture_adapter import FixtureNotionAdapter
 
-COLLECTIONS = ("workspaces", "pages", "databases", "blocks", "views", "linked_views")
+COLLECTION_TYPES = {
+    "workspaces": (domain.NotionWorkspace,),
+    "pages": (domain.NotionPage,),
+    "databases": (domain.NotionDatabase,),
+    "blocks": (domain.NotionTextBlock, domain.NotionCalloutBlock),
+    "views": (domain.NotionView,),
+    "linked_views": (domain.NotionLinkedView,),
+}
 TYPES = {
     name: value
     for name, value in vars(domain).items()
@@ -57,31 +71,65 @@ def decode(value: Any) -> Any:
     return {key: decode(item) for key, item in value.items()}
 
 
-def durable_probe(path: Path) -> FixtureNotionAdapter:
+def _restore_snapshot(probe: FixtureNotionAdapter, path: Path, *, require_existing: bool) -> None:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if require_existing:
+            raise ProductBuildError("fixture provider snapshot is missing") from None
+        return
+    except (OSError, UnicodeError):
+        raise ProductBuildError("fixture provider snapshot could not be read") from None
+
+    try:
+        payload = decode(json.loads(raw))
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        raise ProductBuildError("fixture provider snapshot is invalid") from None
+    if type(payload) is not dict or set(payload) != set(COLLECTION_TYPES):
+        raise ProductBuildError("fixture provider snapshot shape is invalid")
+    for name, kinds in COLLECTION_TYPES.items():
+        records = payload[name]
+        if type(records) is not dict or any(
+            type(record) not in kinds or record.id != identifier
+            for identifier, record in records.items()
+        ):
+            raise ProductBuildError("fixture provider snapshot collection is invalid")
+        setattr(probe, name, records)
+
+
+def durable_probe(
+    path: Path, *, require_existing: bool = False, primary_spec: ProductSpec | None = None
+) -> FixtureNotionAdapter:
+    """Restore saved simulated state without writing on open."""
     probe = FixtureNotionAdapter()
-    if path.exists():
-        payload = decode(json.loads(path.read_text()))
-        if set(payload) != set(COLLECTIONS):
-            raise ValueError("fixture provider snapshot shape")
-        for name in COLLECTIONS:
-            setattr(probe, name, payload[name])
+    _restore_snapshot(probe, path, require_existing=require_existing)
 
     def persist():
-        write_json(path, encode({name: getattr(probe, name) for name in COLLECTIONS}))
+        write_json(path, encode({name: getattr(probe, name) for name in COLLECTION_TYPES}))
 
     for name in dir(probe):
         original = getattr(probe, name)
         if name.startswith("_") or not inspect.iscoroutinefunction(original):
             continue
 
-        def bind(method):
+        def bind(method, method_name: str):
             async def wrapped(*args, **kwargs):
+                first_page = method_name == "create_page" and not probe.pages
                 result = await method(*args, **kwargs)
+                # The builder normally sets ownership only after create_page returns.
+                if (
+                    first_page
+                    and primary_spec is not None
+                    and result.parent_type == "workspace"
+                    and result.parent_id == require_workspace_id(probe)
+                    and result.title == primary_spec.title
+                ):
+                    result.properties[SPEC_ID_PROPERTY] = str(primary_spec.spec_id)
+                    result.properties[PRODUCT_ID_PROPERTY] = str(primary_spec.product_id)
                 persist()
                 return result
 
             return wrapped
 
-        setattr(probe, name, bind(original))
-    persist()
+        setattr(probe, name, bind(original, name))
     return probe

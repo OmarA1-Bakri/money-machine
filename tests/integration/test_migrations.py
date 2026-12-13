@@ -178,6 +178,7 @@ async def test_every_declared_check_constraint_is_live(engine: AsyncEngine) -> N
         "ck_jobs_status_taxonomy",
         "ck_jobs_attempt_within_budget",
         "ck_product_specs_anchor_at_least_real_price",
+        "ck_product_specs_build_spec_is_object",
         "ck_product_specs_successor_starts_a_new_workflow",
         "ck_effect_attempts_effect_state_evidence",
         "ck_agent_definitions_commissioned_requires_evidence",
@@ -206,6 +207,7 @@ async def test_append_only_tables_refuse_updates_and_deletes(engine: AsyncEngine
     assert set(triggers) == {
         "agent_runs_start_is_write_once",
         "events_are_append_only",
+        "product_specs_build_spec_is_write_once",
         "receipts_are_append_only",
     }
 
@@ -224,7 +226,11 @@ async def test_downgrade_removes_the_append_only_triggers(
         ).scalar_one()
         functions = (
             await connection.execute(
-                text("SELECT count(*) FROM pg_proc WHERE proname = 'money_machine_refuse_mutation'")
+                text(
+                    "SELECT count(*) FROM pg_proc"
+                    " WHERE proname IN ('money_machine_refuse_mutation',"
+                    " 'money_machine_protect_product_build_spec')"
+                )
             )
         ).scalar_one()
 

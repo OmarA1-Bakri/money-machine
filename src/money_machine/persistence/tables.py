@@ -978,6 +978,7 @@ class ProductSpec(Identified):
     experiment_plan: Mapped[str] = text_column(length=1000)
     concept_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     rule_version: Mapped[str] = text_column(length=64)
+    build_spec: Mapped[JsonObject | None] = mapped_column(JsonB, nullable=True)
     created_at: Mapped[datetime] = moment(default_now=True)
 
     __table_args__ = (
@@ -985,6 +986,7 @@ class ProductSpec(Identified):
         # Target for the listing_versions composite foreign key.
         UniqueConstraint("id", "product_id"),
         CheckConstraint("anchor_price >= real_price", name="anchor_at_least_real_price"),
+        CheckConstraint("jsonb_typeof(build_spec) = 'object'", name="build_spec_is_object"),
         CheckConstraint(
             "parent_spec_id IS NULL OR parent_spec_id <> id", name="spec_is_not_its_own_parent"
         ),

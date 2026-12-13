@@ -75,6 +75,29 @@ async def setup_run(session: AsyncSession):
     return job, active, context
 
 
+async def wait_for_agent_runs_lock_waiter(
+    session_factory: async_sessionmaker[AsyncSession], *, timeout: float = 30.0
+) -> None:
+    """Wait until a backend is blocked on an ``agent_runs`` table lock.
+
+    PostgreSQL lock state is observed directly; no fixed delay decides the race.
+    """
+    import asyncio
+
+    query = text(
+        "SELECT count(*) FROM pg_locks WHERE relation = 'agent_runs'::regclass AND NOT granted"
+    )
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        async with session_factory() as probe:
+            waiting = await probe.scalar(query)
+        if waiting:
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("downgrade never blocked on the agent_runs table lock")
+
+
 async def test_start_is_visible_before_terminal_result(
     session_factory: async_sessionmaker[AsyncSession],
 ):
@@ -669,6 +692,25 @@ async def test_started_run_derives_the_commissioning_gate_it_executes(
         await session.commit()
 
 
+async def test_production_a07_start_without_registry_definition_fails_before_insert(
+    session_factory,
+):
+    """A requested production start cannot silently skip its evidence stamp."""
+    async with session_factory() as session:
+        _, active, context = await setup_run(session)
+        with pytest.raises(ValueError, match="registry definition"):
+            await active.persist_started_run(context, lease_owner="fixture-worker", production=True)
+        assert list(await session.scalars(select(AgentRun))) == []
+        # Explicit simulation remains allowed and stores a historical SQL NULL.
+        run = await active.persist_started_run(context, lease_owner="fixture-worker")
+        assert run.execution_context is None
+        await session.commit()
+    async with session_factory() as verify:
+        kept = await verify.get(AgentRun, context.run_id)
+        assert kept is not None and kept.execution_context is None
+        assert kept.status == "RUNNING" and kept.completed_at is None
+
+
 async def test_start_evidence_and_identity_are_write_once_across_sessions(
     session_factory, repository_root
 ):
@@ -771,6 +813,74 @@ async def test_destructive_downgrade_refuses_stamped_start_evidence(
         row = await session.get(AgentRun, context.run_id)
         assert row is not None and row.execution_context is not None
         assert row.status == "SUCCESS"
+
+
+async def test_downgrade_holds_the_agent_runs_lock_across_its_evidence_check(
+    test_database, repository_root
+):
+    """Evidence committed while a downgrade waits must still stop the drop.
+
+    A writer persists start evidence and leaves it uncommitted. The downgrade must
+    take the table lock before reading evidence, so it waits instead of deciding on
+    the pre-insert snapshot. Once the writer commits, the evidence is seen and the
+    downgrade refuses rather than dropping the column underneath it.
+    """
+    import asyncio
+    from contextlib import suppress
+
+    from money_machine.config.runtime import DatabaseSettings
+    from money_machine.persistence.database import create_engine, create_session_factory
+    from tests.integration.alembic_support import downgrade, upgrade
+
+    registry_definition = AgentRegistry.from_yaml(repository_root).get("A07")
+    await asyncio.to_thread(upgrade, test_database, repository_root, "d4e5f6a7b8c9")
+    engine = create_engine(DatabaseSettings(url=test_database))
+    session_factory = create_session_factory(engine)
+    try:
+        async with session_factory() as setup:
+            _, _, context = await setup_run(setup)
+            await setup.commit()
+
+        async with session_factory() as writer:
+            await observer(writer).persist_started_run(
+                context,
+                lease_owner="fixture-worker",
+                registry_definition=registry_definition,
+            )
+            task = asyncio.create_task(
+                asyncio.to_thread(downgrade, test_database, repository_root, "c3d4e5f6a7b8")
+            )
+            try:
+                await wait_for_agent_runs_lock_waiter(session_factory)
+                await writer.commit()
+                with pytest.raises(RuntimeError, match="retain start evidence"):
+                    await task
+            finally:
+                if not task.done():
+                    await writer.rollback()
+                    with suppress(Exception):
+                        await task
+
+        async with session_factory() as verify:
+            row = await verify.get(AgentRun, context.run_id)
+            assert row is not None and row.execution_context is not None
+            column = await verify.scalar(
+                text(
+                    "SELECT count(*) FROM information_schema.columns"
+                    " WHERE table_name = 'agent_runs' AND column_name = 'execution_context'"
+                )
+            )
+            trigger = await verify.scalar(
+                text(
+                    "SELECT count(*) FROM pg_trigger"
+                    " WHERE tgname = 'agent_runs_start_is_write_once' AND NOT tgisinternal"
+                )
+            )
+            version = await verify.scalar(text("SELECT version_num FROM alembic_version"))
+        assert column == 1 and trigger == 1
+        assert version == "d4e5f6a7b8c9"
+    finally:
+        await engine.dispose()
 
 
 async def test_start_evidence_trigger_and_function_are_live(engine):
