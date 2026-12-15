@@ -33,21 +33,43 @@ def _production_service_block(service_name: str) -> str:
     return match.group("body")
 
 
-def _compose_config(environment: dict[str, str] | None = None) -> dict[str, Any]:
-    process_environment = os.environ.copy()
-    if environment is not None:
-        process_environment.update(environment)
+def _compose_config(
+    environment: dict[str, str], *, compose_file: str = "compose.yaml"
+) -> dict[str, Any]:
+    process_environment = {
+        name: value for name, value in os.environ.items() if not name.startswith("COMPOSE_")
+    }
     # The contract test must not inherit a developer DATABASE_URL or repo-local
     # .env file; both would mask the nested defaults this test is proving.
-    process_environment["DATABASE_URL"] = ""
-    result = subprocess.run(
-        ["docker", "compose", "--env-file", os.devnull, "config", "--format", "json"],
-        cwd=ROOT,
-        check=True,
-        capture_output=True,
-        env=process_environment,
-        text=True,
-    )
+    overrides = {
+        **environment,
+        "COMPOSE_DISABLE_ENV_FILE": "1",
+        "DATABASE_URL": "",
+        "DATABASE_PASSWORD": "",
+    }
+    process_environment.update(overrides)
+    if "WSL_DISTRO_NAME" in process_environment:
+        process_environment["WSLENV"] = ":".join(overrides)
+    try:
+        result = subprocess.run(
+            [
+                "docker",
+                "compose",
+                "-f",
+                compose_file,
+                "config",
+                "--no-path-resolution",
+                "--format",
+                "json",
+            ],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            env=process_environment,
+            text=True,
+        )
+    except OSError as error:
+        pytest.skip(f"Docker Compose CLI unavailable: {error}")
     return cast(dict[str, Any], json.loads(result.stdout))
 
 
@@ -64,6 +86,38 @@ def test_compose_declares_truthful_foundation_services() -> None:
 def test_production_compose_keeps_uncommissioned_processes_fail_closed() -> None:
     assert 'restart: "no"' in _production_service_block("worker")
     assert 'restart: "no"' in _production_service_block("scheduler")
+
+
+def test_production_compose_cli_resolves_private_service_configuration() -> None:
+    config = _compose_config(
+        {
+            "POSTGRES_DB": "money_machine",
+            "POSTGRES_USER": "money_machine",
+            "POSTGRES_PASSWORD": "ci-validation-only",
+        },
+        compose_file="compose.prod.yaml",
+    )
+    services = cast(dict[str, dict[str, Any]], config["services"])
+    assert set(services) == {"api", "postgres", "scheduler", "web", "worker"}
+
+    dockerfiles = {
+        "api": "infra/docker/api.Dockerfile",
+        "scheduler": "infra/docker/api.Dockerfile",
+        "web": "infra/docker/web.Dockerfile",
+        "worker": "infra/docker/api.Dockerfile",
+    }
+    for service_name, dockerfile in dockerfiles.items():
+        build = services[service_name]["build"]
+        assert build["context"] == ".", service_name
+        assert build["dockerfile"] == dockerfile, service_name
+        assert (ROOT / dockerfile).is_file(), dockerfile
+
+    for service_name, service in services.items():
+        assert not service.get("ports"), service_name
+        assert service.get("network_mode") != "host", service_name
+
+    for service_name in ("worker", "scheduler"):
+        assert services[service_name]["restart"] == "no", service_name
 
 
 def test_compose_shares_one_interpolated_database_contract() -> None:
@@ -92,17 +146,14 @@ def test_compose_cli_resolves_custom_credentials_without_developer_env() -> None
         "DATABASE_PASSWORD": "",
         "DATABASE_PASSWORD_FALLBACK": "contract_password",
     }
-    try:
-        config = _compose_config(
-            {
-                "POSTGRES_DB": expected_environment["POSTGRES_DB"],
-                "POSTGRES_USER": expected_environment["POSTGRES_USER"],
-                "POSTGRES_PASSWORD": expected_environment["POSTGRES_PASSWORD"],
-                "DATABASE_URL": "postgresql+asyncpg://stale:stale@elsewhere:5432/stale",
-            }
-        )
-    except OSError as error:
-        pytest.skip(f"Docker Compose CLI unavailable: {error}")
+    config = _compose_config(
+        {
+            "POSTGRES_DB": expected_environment["POSTGRES_DB"],
+            "POSTGRES_USER": expected_environment["POSTGRES_USER"],
+            "POSTGRES_PASSWORD": expected_environment["POSTGRES_PASSWORD"],
+            "DATABASE_URL": "postgresql+asyncpg://stale:stale@elsewhere:5432/stale",
+        }
+    )
     services = cast(dict[str, dict[str, Any]], config["services"])
     for service_name in DATABASE_SERVICES:
         assert services[service_name]["environment"] == expected_environment
