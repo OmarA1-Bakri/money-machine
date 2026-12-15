@@ -10,7 +10,7 @@
   "scripts": {
     "build": "pnpm --filter @money-machine/web build",
     "lint": "pnpm --filter @money-machine/web lint",
-    "test": "pnpm --filter @money-machine/web test",
+    "test": "node scripts/run-web-tests.mjs",
     "typecheck": "pnpm --filter @money-machine/web typecheck"
   }
 }
