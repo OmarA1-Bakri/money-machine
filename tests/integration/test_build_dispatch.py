@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from dataclasses import dataclass
-from datetime import timedelta
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from money_machine.agents.base import AgentDefinition
+from money_machine.agents.runtime import AgentRunner
 from money_machine.application.build_dispatch import (
     BuildDispatchError,
     dedupe_pass_key,
@@ -20,10 +24,19 @@ from money_machine.application.build_dispatch import (
 )
 from money_machine.application.build_spec import product_spec_record
 from money_machine.domain.events import EventName
+from money_machine.domain.models.jobs import AgentResult, JobEnvelope
 from money_machine.domain.models.product_spec import ProductSpec
 from money_machine.domain.services.dedupe import normalize_title
+from money_machine.integrations.llm.fake_provider import FakeLLMProvider
+from money_machine.orchestration import worker
 from money_machine.orchestration.event_dispatcher import EventDispatcher
+from money_machine.orchestration.leases import claim_ready_job
+from money_machine.orchestration.scheduler import promote_due_jobs
+from money_machine.orchestration.worker import (
+    _execute_job_with_runner,  # pyright: ignore[reportPrivateUsage]
+)
 from money_machine.persistence import tables as t
+from money_machine.persistence.seed import seed as seed_registry
 from money_machine.persistence.unit_of_work import UnitOfWork
 from tests.integration.factories import NOW, make_agent_run, make_job, make_shop, make_workflow
 from tests.unit.agents.test_notion_product_builder_variants import planner_spec
@@ -86,13 +99,15 @@ async def seed(session: AsyncSession, problem: str = "") -> Candidate:
         )
     await session.flush()
     parent = await make_job(
-        session, workflow, status="PENDING" if problem == "early" else "SUCCEEDED"
+        session, workflow, status="PENDING" if problem in {"early", "unexecuted"} else "SUCCEEDED"
     )
     parent.job_type = "ResearchCollectionJob" if problem == "wrong_job" else "DedupeJob"
     parent.owner_agent_id = "A03" if problem == "wrong_agent" else "A06"
     parent.object_id = spec.spec_id
     parent.object_type = "product_specs"
     parent.input = {"spec_id": str(spec.spec_id)}
+    parent.success_contract = {"output_model": "DedupeResult"}
+    parent.side_effect_class = "NONE"
     parent.allowed_mode = "draft" if problem == "draft" else "simulation"
     session.add(
         t.JobDependency(
@@ -102,7 +117,7 @@ async def seed(session: AsyncSession, problem: str = "") -> Candidate:
         )
     )
     verdict_id = uuid4()
-    if problem != "missing":
+    if problem not in {"missing", "unexecuted"}:
         verdict_workflow = (
             await make_workflow(session, shop) if problem == "wrong_workflow" else workflow
         )
@@ -166,6 +181,107 @@ async def assert_event_and_build_counts(session: AsyncSession, *, events: int, b
 
 async def assert_counts(session: AsyncSession, count: int) -> None:
     await assert_event_and_build_counts(session, events=count, builds=count)
+
+
+async def execute_dedupe(
+    session_factory: async_sessionmaker[AsyncSession], runner: AgentRunner, candidate: Candidate
+) -> AgentResult | None:
+    worker_id = "dedupe-catalogue-worker"
+    async with session_factory() as scheduler:
+        (ready,) = await promote_due_jobs(scheduler, now=datetime.now(UTC))
+        assert ready.id == candidate.parent_id
+        await scheduler.commit()
+    async with session_factory() as execution:
+        now = datetime.now(UTC)
+        job = await claim_ready_job(
+            execution, worker_id=worker_id, now=now, lease_duration=timedelta(minutes=5)
+        )
+        assert job is not None and job.id == candidate.parent_id
+        assert job.status == "RUNNING"
+        return await _execute_job_with_runner(runner, UnitOfWork(execution), job, worker_id, now)
+
+
+async def assert_dedupe_blocked(session: AsyncSession, candidate: Candidate) -> None:
+    job = await session.get(t.Job, candidate.parent_id)
+    assert job is not None
+    assert (job.status, job.lease_owner, job.lease_expires_at) == ("BLOCKED", None, None)
+    assert await session.scalar(select(t.AgentRun.id).where(t.AgentRun.job_id == job.id)) is None
+    assert await session.scalar(select(t.DedupeResult.id)) is None
+    assert await session.scalar(select(t.Event.id).where(t.Event.job_id == job.id)) is None
+    await assert_counts(session, 0)
+
+
+@pytest.mark.parametrize("active", [True, False], ids=["active", "inactive"])
+async def test_dedupe_requires_a_spec_for_each_active_product(
+    session_factory: async_sessionmaker[AsyncSession], repository_root: Path, active: bool
+) -> None:
+    async with session_factory() as setup:
+        candidate = await seed(setup, "unexecuted")
+        await seed_registry(setup, repository_root=repository_root)
+        product = await setup.get(t.Product, candidate.spec.product_id)
+        assert product is not None
+        setup.add(
+            t.Product(
+                id=uuid4(),
+                shop_id=product.shop_id,
+                workflow_id=product.workflow_id,
+                producing_job_id=candidate.prerequisite_id,
+                identity="Budget Tracker",
+                base_category="finance",
+                working_title="Monthly Budget Tracker",
+                active=active,
+                deactivated_at=None if active else NOW,
+            )
+        )
+        await setup.commit()
+
+    runner = AgentRunner.from_repository_root(repository_root, provider=FakeLLMProvider())
+    result = await execute_dedupe(session_factory, runner, candidate)
+    async with session_factory() as readback:
+        if active:
+            await assert_dedupe_blocked(readback, candidate)
+            assert result is None
+        else:
+            assert result is not None and result.status == "SUCCESS"
+            verdict = (await readback.scalars(select(t.DedupeResult))).one()
+            assert (verdict.job_id, verdict.spec_id, verdict.outcome) == (
+                candidate.parent_id,
+                candidate.spec.spec_id,
+                "PASS",
+            )
+            assert result.output["compared_specs"] == 0
+            await assert_counts(readback, 1)
+
+
+@pytest.mark.parametrize("missing_grant", ["database.read", "configuration.read"])
+async def test_dedupe_requires_both_read_grants_before_loading_inputs(
+    session_factory: async_sessionmaker[AsyncSession],
+    repository_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing_grant: str,
+) -> None:
+    async with session_factory() as setup:
+        candidate = await seed(setup, "unexecuted")
+        await seed_registry(setup, repository_root=repository_root)
+        await setup.commit()
+
+    runner = AgentRunner.from_repository_root(repository_root, provider=FakeLLMProvider())
+    definition_for_job = runner.definition_for_job
+
+    def without_grant(job: JobEnvelope) -> AgentDefinition:
+        definition = definition_for_job(job)
+        assert definition.agent_id == "A06" and missing_grant in definition.allowed_tools
+        allowed_tools = tuple(tool for tool in definition.allowed_tools if tool != missing_grant)
+        return replace(definition, allowed_tools=allowed_tools)
+
+    loader = AsyncMock(wraps=worker.load_dedupe_inputs)
+    monkeypatch.setattr(runner, "definition_for_job", without_grant)
+    monkeypatch.setattr(worker, "load_dedupe_inputs", loader)
+
+    assert await execute_dedupe(session_factory, runner, candidate) is None
+    async with session_factory() as readback:
+        await assert_dedupe_blocked(readback, candidate)
+    loader.assert_not_called()
 
 
 async def test_dispatch_pins_one_build_and_revalidates_at_execution(

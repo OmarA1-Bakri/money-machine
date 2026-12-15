@@ -43,6 +43,12 @@ CANONICAL_PROMPT_INVENTORY: Final = (
         "eb6f318264a5cddda1c6cddde143d9e6accba4c732d0b725226d0e5f36f4fa2b",
     ),
     (
+        "prompts/agents/A06/v1.md",
+        "agent://A06/system/v1",
+        1,
+        "68e28a0f388e225451fb0b829916683b8e01f7956272adceef3abbce3ee3574c",
+    ),
+    (
         "prompts/agents/A07/v1.md",
         "agent://A07/system/v1",
         1,
@@ -172,11 +178,11 @@ async def prompt_inventory(session: AsyncSession) -> list[tuple[str, str, int, s
 
 def assert_canonical_prompt_inventory(observed: list[tuple[str, str, int, str]]) -> None:
     """Assert exactly the canonical prompt rows, once each, with no derived expectation."""
-    assert len(CANONICAL_PROMPT_INVENTORY) == 21
-    assert len(observed) == 21
-    assert len({source_path for source_path, _, _, _ in observed}) == 21
-    assert len({reference for _, reference, _, _ in observed}) == 21
-    assert len({digest for _, _, _, digest in observed}) == 21
+    assert len(CANONICAL_PROMPT_INVENTORY) == 22
+    assert len(observed) == 22
+    assert len({source_path for source_path, _, _, _ in observed}) == 22
+    assert len({reference for _, reference, _, _ in observed}) == 22
+    assert len({digest for _, _, _, digest in observed}) == 22
     assert set(observed) == set(CANONICAL_PROMPT_INVENTORY)
     assert A08_RUNTIME_PROMPT in observed
     assert A09_RUNTIME_PROMPT in observed
@@ -191,7 +197,7 @@ async def test_seed_inserts_the_canonical_configuration(
 
     assert report.shops_created == 1
     assert report.agents_created == 16
-    assert report.prompt_versions_created == 21  # 16 session + five runtime agent prompts
+    assert report.prompt_versions_created == 22
     assert report.config_references_created == len(SEEDED_CONFIG_FILES)
     assert report.changed
     assert_canonical_prompt_inventory(await prompt_inventory(session))
@@ -224,6 +230,7 @@ async def test_seed_is_idempotent(session: AsyncSession, repository_root: Path) 
         for row in (await session.execute(select(AgentDefinition))).scalars().all()
     }
     prompts_before = await prompt_inventory(session)
+    assert_canonical_prompt_inventory(prompts_before)
 
     second = await seed(session, repository_root=repository_root)
     third = await seed(session, repository_root=repository_root)

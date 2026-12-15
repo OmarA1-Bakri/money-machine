@@ -18,6 +18,7 @@ from money_machine.agents.implementations.notion_product_builder import BUILD_PH
 from money_machine.agents.implementations.simulated_product_build import SimulatedProductBuildAgent
 from money_machine.agents.runtime import AgentRunner
 from money_machine.application.autonomous_sale_review import SimulatedAutonomousSaleRefusal
+from money_machine.application.build_dispatch import load_dispatched_build_spec
 from money_machine.application.build_provenance import (
     BuildProvenanceReason,
     inspect_build_provenance,
@@ -45,7 +46,7 @@ from tests.integration.test_autonomous_sale_review import (
     _synthetic_interval,  # pyright: ignore[reportPrivateUsage]
     _transport,  # pyright: ignore[reportPrivateUsage]
 )
-from tests.integration.test_build_dispatch import Candidate, dispatch
+from tests.integration.test_build_dispatch import Candidate, assert_counts, dispatch
 from tests.integration.test_build_dispatch import seed as seed_dedupe
 from tests.integration.test_build_provenance import SeededBuild
 
@@ -76,6 +77,18 @@ async def completion(
         workflow_id=candidate.spec.workflow_id,
         job_id=job_id,
         payload=payload,
+    )
+
+
+async def replay_dedupe_pass(session: AsyncSession, event: t.Event) -> tuple[UUID, ...]:
+    return await EventDispatcher(UnitOfWork(session)).dispatch(
+        event_name=EventName.DEDUPE_PASSED,
+        aggregate_type=event.aggregate_type,
+        aggregate_id=event.aggregate_id,
+        workflow_id=event.workflow_id,
+        job_id=event.job_id,
+        payload=event.payload,
+        occurred_at=event.occurred_at,
     )
 
 
@@ -173,6 +186,219 @@ async def reclaim_rolled_back_attempt(
         )
         assert reclaimed.id == job_id and reclaimed.attempt == 1
         await recovery.commit()
+
+
+@pytest.mark.parametrize("case", ["duplicate", "stale", "draft", "wrong_worker"])
+async def test_leased_dedupe_never_builds_rejected_candidates(
+    session_factory: async_sessionmaker[AsyncSession], repository_root: Path, case: str
+) -> None:
+    async with session_factory() as setup:
+        candidate = await seed_dedupe(setup, "unexecuted")
+        spec = candidate.spec
+        other_id = uuid4()
+        if case == "duplicate":
+            product = await setup.get(t.Product, spec.product_id)
+            assert product is not None
+            other = t.Product(
+                id=uuid4(),
+                shop_id=product.shop_id,
+                workflow_id=product.workflow_id,
+                producing_job_id=spec.producing_job_id,
+                identity=spec.identity,
+                base_category=spec.base_category,
+                working_title=spec.title,
+            )
+            setup.add(other)
+            await setup.flush()
+            setup.add(
+                product_spec_record(
+                    spec.model_copy(update={"spec_id": other_id, "product_id": other.id})
+                )
+            )
+        elif case == "stale":
+            setup.add(
+                product_spec_record(
+                    spec.model_copy(update={"spec_id": other_id, "version": spec.version + 1})
+                )
+            )
+        elif case == "draft":
+            parent = await setup.get(t.Job, candidate.parent_id)
+            assert parent is not None
+            parent.allowed_mode = "draft"
+        await seed(setup, repository_root=repository_root)
+        await promote_due_jobs(setup, now=datetime.now(UTC))
+        await setup.commit()
+
+    runner = AgentRunner.from_repository_root(repository_root, provider=FakeLLMProvider())
+    async with session_factory() as worker:
+        now = datetime.now(UTC)
+        job = await claim_ready_job(worker, worker_id=WORKER, now=now, lease_duration=LEASE)
+        assert job is not None and job.id == candidate.parent_id
+        await worker.commit()
+        result = await _execute_job_with_runner(
+            runner, UnitOfWork(worker), job, "other" if case == "wrong_worker" else WORKER, now
+        )
+
+    async with session_factory() as readback:
+        await assert_counts(readback, 0)
+        verdict = (await readback.scalars(select(t.DedupeResult))).one_or_none()
+        run = (
+            await readback.scalars(
+                select(t.AgentRun).where(t.AgentRun.job_id == candidate.parent_id)
+            )
+        ).one_or_none()
+        if case != "duplicate":
+            assert result is None and verdict is None and run is None
+            parent = await readback.get(t.Job, candidate.parent_id)
+            assert parent is not None and parent.status == (
+                "RUNNING" if case == "wrong_worker" else "BLOCKED"
+            )
+            return
+        assert result is not None and result.emitted_events == (EventName.DEDUPE_FAILED,)
+        assert run is not None and run.status == "SUCCESS"
+        assert verdict is not None and verdict.outcome == "TOO_CLOSE"
+        assert len(result.evidence) == len({item.evidence_id for item in result.evidence}) == 3
+        assert verdict.id == UUID(str(result.output["result_id"]))
+        comparison = (await readback.scalars(select(t.DedupeComparison))).one()
+        assert (comparison.dedupe_result_id, comparison.compared_spec_id) == (verdict.id, other_id)
+        collisions = (await readback.scalars(select(t.DedupeCollision))).all()
+        assert {c.reason for c in collisions} == {
+            "TITLE_SIMILARITY",
+            "EXACT_IDENTITY_CATEGORY",
+            "CONCEPT_FINGERPRINT",
+        }
+        assert all(
+            c.dedupe_result_id == verdict.id and c.other_spec_id == other_id for c in collisions
+        )
+
+
+async def test_leased_build_executes_from_committed_dedupe_and_dispatch_replay(
+    session_factory: async_sessionmaker[AsyncSession],
+    repository_root: Path,
+    tmp_path: Path,
+) -> None:
+    async with session_factory() as setup:
+        candidate = await seed_dedupe(setup, "unexecuted")
+        await seed(setup, repository_root=repository_root)
+        (ready,) = await promote_due_jobs(setup, now=datetime.now(UTC))
+        assert ready.id == candidate.parent_id
+        await setup.commit()
+
+    runner = AgentRunner.from_repository_root(repository_root, provider=FakeLLMProvider())
+    async with session_factory() as dedupe_worker:
+        assert (await dedupe_worker.scalars(select(t.DedupeResult.id))).one_or_none() is None
+        await assert_counts(dedupe_worker, 0)
+        claimed_at = datetime.now(UTC)
+        dedupe_job = await claim_ready_job(
+            dedupe_worker, worker_id=WORKER, now=claimed_at, lease_duration=LEASE
+        )
+        assert dedupe_job is not None and dedupe_job.id == candidate.parent_id
+        dedupe = await _execute_job_with_runner(
+            runner, UnitOfWork(dedupe_worker), dedupe_job, WORKER, claimed_at
+        )
+        assert dedupe is not None, "the canonical worker must execute the leased A06 job"
+        assert (dedupe.agent_id, dedupe.status) == ("A06", "SUCCESS")
+
+    spec = candidate.spec
+    build_jobs = select(t.Job).where(t.Job.job_type == "ProductBuildJob")
+    qa_jobs = select(t.Job).where(t.Job.job_type == "ProductQAJob")
+    effect_ids = select(t.EffectAttempt.id)
+    async with session_factory() as readback:
+        parent = await readback.get(t.Job, candidate.parent_id)
+        assert parent is not None and parent.status == "SUCCEEDED"
+        dedupe_run = await readback.get(t.AgentRun, dedupe.agent_run_id)
+        assert dedupe_run is not None and (dedupe_run.job_id, dedupe_run.status) == (
+            parent.id,
+            "SUCCESS",
+        )
+        verdict = (await readback.scalars(select(t.DedupeResult))).one()
+        assert (verdict.job_id, verdict.workflow_id, verdict.spec_id, verdict.outcome) == (
+            parent.id,
+            spec.workflow_id,
+            spec.spec_id,
+            "PASS",
+        )
+        assert verdict.concept_fingerprint == spec.concept_fingerprint
+        assert dedupe.output["result_id"] == str(verdict.id)
+        event = (
+            await readback.scalars(
+                select(t.Event).where(t.Event.event_name == EventName.DEDUPE_PASSED)
+            )
+        ).one()
+        assert (event.job_id, event.aggregate_id, event.workflow_id) == (
+            parent.id,
+            parent.id,
+            spec.workflow_id,
+        )
+        assert event.payload["result_id"] == str(verdict.id)
+        job = (await readback.scalars(build_jobs)).one()
+        job_id = job.id
+        assert (job.owner_agent_id, job.object_id, job.status) == (
+            "A07",
+            spec.product_id,
+            "PENDING",
+        )
+        assert job.input["dedupe_result_id"] == str(verdict.id)
+        assert await load_dispatched_build_spec(readback, job) == spec
+    build_runs = select(t.AgentRun).where(t.AgentRun.job_id == job_id)
+    build_artifacts = select(t.Artifact).where(t.Artifact.producing_job_id == job_id)
+
+    async with session_factory() as pending_replay:
+        assert await replay_dedupe_pass(pending_replay, event) == ()
+        await pending_replay.commit()
+
+    async with session_factory() as pending_readback:
+        await assert_counts(pending_readback, 1)
+        pending_job = (await pending_readback.scalars(build_jobs)).one()
+        assert (pending_job.id, pending_job.status) == (job_id, "PENDING")
+        assert (await pending_readback.scalars(build_runs)).one_or_none() is None
+        assert (await pending_readback.scalars(effect_ids)).one_or_none() is None
+        await assert_no_settlement(pending_readback, job_id)
+        assert not tuple(tmp_path.iterdir())
+        (ready,) = await promote_due_jobs(pending_readback, now=datetime.now(UTC))
+        assert ready.id == job_id
+        await pending_readback.commit()
+
+    result = await execute_build(session_factory, repository_root, tmp_path, job_id)
+    assert result is not None and result.status == "SUCCESS"
+    async with session_factory() as replay:
+        built_job = (await replay.scalars(build_jobs)).one()
+        assert (built_job.id, built_job.status) == (job_id, "SUCCEEDED")
+        run = (await replay.scalars(build_runs)).one()
+        assert (run.id, run.status) == (result.agent_run_id, "SUCCESS")
+        build = (await replay.scalars(select(t.NotionBuild))).one()
+        assert (build.job_id, build.agent_run_id, build.spec_id) == (
+            job_id,
+            result.agent_run_id,
+            spec.spec_id,
+        )
+        assert build.completed_at is not None
+        artifact = (await replay.scalars(build_artifacts)).one()
+        assert artifact.producing_agent_run_id == result.agent_run_id
+        manifest = Path(artifact.storage_reference)
+        assert manifest.parent == tmp_path / str(job_id)
+        assert sha256(manifest.read_bytes()).hexdigest() == artifact.sha256
+        qa = (await replay.scalars(qa_jobs)).one()
+        qa_dependency = (
+            await replay.scalars(select(t.JobDependency).where(t.JobDependency.job_id == qa.id))
+        ).one()
+        assert qa_dependency.depends_on_job_id == job_id
+        assert qa_dependency.satisfied_at is not None
+        assert qa.input["build_result_id"] == str(build.id)
+        assert qa.input["artifact_id"] == str(artifact.id)
+        effects = set(await replay.scalars(effect_ids))
+        assert await replay_dedupe_pass(replay, event) == ()
+        await replay.commit()
+
+    async with session_factory() as final:
+        await assert_counts(final, 1)
+        final_job = (await final.scalars(build_jobs)).one()
+        assert (final_job.id, final_job.status) == (job_id, "SUCCEEDED")
+        assert (await final.scalars(build_runs)).one().id == run.id
+        assert (await final.scalars(select(t.NotionBuild.id))).one() == build.id
+        assert (await final.scalars(build_artifacts)).one().id == artifact.id
+        assert (await final.scalars(qa_jobs)).one().id == qa.id
+        assert set(await final.scalars(effect_ids)) == effects
 
 
 async def test_leased_build_settles_one_run_bound_artifact_and_qa_job(

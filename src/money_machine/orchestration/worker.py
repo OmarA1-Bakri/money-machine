@@ -19,7 +19,8 @@ from uuid import UUID
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from money_machine.agents.base import AgentNotCommissionedError
+from money_machine.agents.base import AgentNotCommissionedError, AgentRuntimeError
+from money_machine.agents.implementations.simulated_dedupe import SimulatedDedupeAgent
 from money_machine.agents.implementations.simulated_product_build import SimulatedProductBuildAgent
 from money_machine.agents.implementations.simulated_qa_agent import SimulatedProductQAAgent
 from money_machine.agents.implementations.simulated_variant_agent import SimulatedVariantBuildAgent
@@ -36,6 +37,7 @@ from money_machine.application.build_settlement import (
 from money_machine.application.build_spec import BuildSpecError
 from money_machine.application.primary_qa_input import load_primary_qa_input
 from money_machine.application.primary_qa_settlement import lock_qa_lease, stage_primary_qa
+from money_machine.application.simulated_dedupe import load_dedupe_inputs, stage_dedupe
 from money_machine.application.variant_build_input import (
     VariantBuildInputError,
     load_variant_build_input,
@@ -54,6 +56,7 @@ from money_machine.integrations.llm.fake_provider import FakeLLMProvider
 from money_machine.orchestration._foundation import unavailable
 from money_machine.orchestration.event_dispatcher import EventDispatcher
 from money_machine.orchestration.leases import (
+    LeaseAcquisitionError,
     claim_ready_job,
     deterministic_worker_id,
     heartbeat,
@@ -272,6 +275,8 @@ async def _execute_job_with_runner(
     Returns the AgentResult on success, or None if execution failed.
     This is the REAL claim path: claim → execute → persist → event → successor.
     """
+    if job.job_type == "DedupeJob":
+        return await _execute_leased_dedupe(runner, uow, job, worker_id, now)
     if job.job_type == "ProductBuildJob":
         return await _execute_leased_build(
             runner, uow, job, worker_id, now, simulation_evidence_root
@@ -414,6 +419,103 @@ async def _execute_job_with_runner(
             error,
         )
         await uow.rollback()
+        return None
+
+
+async def _execute_leased_dedupe(
+    runner: AgentRunner, uow: UnitOfWork, claimed: Job, worker_id: str, now: datetime
+) -> AgentResult | None:
+    session = uow.session
+    job_id, attempt = claimed.id, claimed.attempt
+    try:
+        job = await session.get(Job, job_id, populate_existing=True, with_for_update=True)
+        if (
+            job is None
+            or job.job_type != "DedupeJob"
+            or job.status != JobStatus.RUNNING
+            or not worker_id
+            or job.lease_owner != worker_id
+            or job.attempt != attempt
+            or job.lease_expires_at is None
+            or job.lease_expires_at <= datetime.now(UTC)
+        ):
+            raise LeaseAcquisitionError("dedupe lease is no longer held")
+        expires_at = job.lease_expires_at
+        try:
+            if job.owner_agent_id != "A06":
+                raise ValueError("invalid simulation dedupe job owner")
+            envelope = _job_envelope(job)
+            definition = runner.definition_for_job(envelope)
+            if definition.agent_id != "A06" or not {"database.read", "configuration.read"}.issubset(
+                definition.allowed_tools
+            ):
+                raise ValueError("missing A06 read authority")
+            candidate, catalogue = await load_dedupe_inputs(session, job)
+        except ValueError:
+            await release_lease(
+                session,
+                job_id=job_id,
+                worker_id=worker_id,
+                now=datetime.now(UTC),
+                final_status=JobStatus.BLOCKED,
+            )
+            await uow.commit()
+            return None
+        agent = SimulatedDedupeAgent(candidate, catalogue)
+        result, receipt = await runner.execute(
+            session, job=envelope, agent=agent, production=False, run_at=now, lease_owner=worker_id
+        )
+        if result.status == AgentRunStatus.SUCCESS:
+            verdict = agent.verdict
+            if (
+                verdict is None
+                or result.agent_id != "A06"
+                or result.agent_run_id != receipt.run_id
+                or result.output.get("result_id") != str(verdict.result_id)
+                or result.emitted_events
+                != (
+                    (
+                        EventName.DEDUPE_PASSED
+                        if verdict.outcome == "PASS"
+                        else EventName.DEDUPE_FAILED
+                    ),
+                )
+            ):
+                raise ValueError("inconsistent simulation dedupe result")
+            await stage_dedupe(session, job_id, verdict)
+        await release_lease(
+            session,
+            job_id=job_id,
+            worker_id=worker_id,
+            now=datetime.now(UTC),
+            final_status=JobStatus.SUCCEEDED
+            if result.status == AgentRunStatus.SUCCESS
+            else JobStatus.FAILED,
+        )
+        await session.flush()
+        if result.status == AgentRunStatus.SUCCESS:
+            await EventDispatcher(uow).dispatch(
+                event_name=result.emitted_events[0],
+                aggregate_type="Job",
+                aggregate_id=job_id,
+                workflow_id=job.workflow_id,
+                job_id=job_id,
+                payload=dict(result.output),
+                occurred_at=receipt.completed_at,
+            )
+        if datetime.now(UTC) >= expires_at:
+            raise LeaseAcquisitionError("dedupe lease expired during settlement")
+        await uow.commit()
+        return result
+    except (
+        LeaseAcquisitionError,
+        ValueError,
+        SQLAlchemyError,
+        AgentRuntimeError,
+        InvalidTransitionError,
+    ):
+        await uow.rollback()
+        LOGGER.exception("Dedupe job %s settlement refused", job_id)
         return None
 
 
