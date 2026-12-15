@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from json import dumps
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid5
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import NoResultFound
+from sqlalchemy.orm import aliased
 
 from money_machine.agents.implementations.notion_progress import ProviderFailure
 from money_machine.application.build_dispatch import strict_json_equal
@@ -22,8 +24,9 @@ from money_machine.application.variant_build_evidence import (
     read_local,
     read_object,
 )
-from money_machine.domain.enums import AutonomyMode, JobStatus
+from money_machine.domain.enums import AgentRunStatus, AutonomyMode, JobStatus, SideEffectClass
 from money_machine.domain.events import EventName
+from money_machine.domain.models.portfolio import IncidentResult
 from money_machine.orchestration.successor_factory import SuccessorFactory
 from money_machine.orchestration.variant_successor import (
     completion_payload,
@@ -35,6 +38,7 @@ from money_machine.orchestration.variant_successor import (
 from money_machine.persistence import tables as t
 
 if TYPE_CHECKING:
+    from datetime import datetime
     from uuid import UUID
 
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -43,6 +47,16 @@ if TYPE_CHECKING:
 
 
 _PUBLISH_JOB = "VariantPublishJob"
+_OBSERVATION_FAILURES = (
+    ValueError,
+    TypeError,
+    AttributeError,
+    KeyError,
+    NoResultFound,
+    OSError,
+    ProviderFailure,
+    RuntimeError,
+)
 
 
 class VariantLinkVerificationError(ValueError):
@@ -77,6 +91,22 @@ class SimulationVariantLinkVerification:
     artifact_id: UUID
     manifest_sha256: str
     variants: tuple[FixtureVariantLinkObservation, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SimulationIncidentLinkVerification:
+    """A fresh fixture observation tied to the persisted incident resolution."""
+
+    incident_id: UUID
+    affected_link_id: UUID
+    resolution_job_id: UUID
+    resolution_run_id: UUID
+    resolution_result_id: UUID
+    resolved_at: datetime
+    publication_job_id: UUID
+    build_result_id: UUID
+    manifest_sha256: str
+    link: FixtureVariantLinkObservation
 
 
 async def _require_handoff(
@@ -274,16 +304,7 @@ async def verify_simulation_variant_links(
     try:
         with session.no_autoflush:
             return await _verify(session, job_id, evidence_root.resolve())
-    except (
-        ValueError,
-        TypeError,
-        AttributeError,
-        KeyError,
-        NoResultFound,
-        OSError,
-        ProviderFailure,
-        RuntimeError,
-    ):
+    except _OBSERVATION_FAILURES:
         # Parsing and adapter failures can carry provider values or local paths.
         raise VariantLinkVerificationError(
             "simulation variant links could not be verified"
@@ -291,7 +312,7 @@ async def verify_simulation_variant_links(
 
 
 async def _verify(
-    session: AsyncSession, job_id: UUID, root: Path
+    session: AsyncSession, job_id: UUID, root: Path, *, target_variant_id: UUID | None = None
 ) -> SimulationVariantLinkVerification:
     candidate = await session.get_one(t.Job, job_id, populate_existing=True)
     pin = validate_publish_input(candidate.input)
@@ -340,7 +361,10 @@ async def _verify(
     variants: list[FixtureVariantLinkObservation] = []
     for page_id, token in zip(page_ids, spec.palette_tokens, strict=True):
         variant_id = uuid5(build.id, f"variant:{token.name}")
-        variants.append(await _observe_fixture_link(snapshot, page_id, variant_id))
+        if target_variant_id is None or variant_id == target_variant_id:
+            variants.append(await _observe_fixture_link(snapshot, page_id, variant_id))
+    if not variants:
+        raise VariantLinkVerificationError("affected variant is outside the settled build")
     return SimulationVariantLinkVerification(
         job_id=successor.id,
         parent_job_id=parent.id,
@@ -354,4 +378,137 @@ async def _verify(
         artifact_id=artifact.id,
         manifest_sha256=artifact.sha256,
         variants=tuple(variants),
+    )
+
+
+async def verify_simulation_incident_link(
+    session: AsyncSession, *, incident_id: UUID, publication_job_id: UUID, evidence_root: Path
+) -> SimulationIncidentLinkVerification:
+    """Exercise the exact affected fixture link after reading its stored resolution.
+
+    The resolved A09 result identifies the target. Each invocation then reads
+    the settled fixture bytes and exercises that link in a fresh scratch adapter.
+    """
+    try:
+        with session.no_autoflush:
+            return await _verify_incident(session, incident_id, publication_job_id, evidence_root)
+    except _OBSERVATION_FAILURES:
+        raise VariantLinkVerificationError(
+            "simulation incident link could not be verified"
+        ) from None
+
+
+async def _verify_incident(
+    session: AsyncSession, incident_id: UUID, publication_job_id: UUID, evidence_root: Path
+) -> SimulationIncidentLinkVerification:
+    opener = aliased(t.Job)
+    statement = (
+        select(t.Incident, t.WorkflowRun, opener, t.Job, t.AgentRun, t.AssetLink)
+        .select_from(t.Incident)
+        .join(t.WorkflowRun, t.WorkflowRun.id == t.Incident.workflow_id)
+        .join(opener, opener.id == t.Incident.opened_by_job_id)
+        .join(t.Job, t.Job.id == t.Incident.resolved_by_job_id)
+        .join(
+            t.AgentRun,
+            and_(t.AgentRun.job_id == t.Job.id, t.AgentRun.job_attempt == t.Job.attempt),
+        )
+        .join(t.AssetLink, t.AssetLink.id == t.Incident.affected_object_id)
+        .where(t.Incident.id == incident_id)
+        .execution_options(populate_existing=True)
+        .limit(2)
+    )
+    rows = (await session.execute(statement)).tuples().all()
+    if len(rows) != 1:
+        raise VariantLinkVerificationError("incident requires one resolution run for its attempt")
+    incident, workflow, opening, job, run, affected = rows[0]
+
+    def resolution_state(
+        row: tuple[t.Incident, t.WorkflowRun, t.Job, t.Job, t.AgentRun, t.AssetLink],
+    ) -> tuple[object, ...]:
+        return tuple(
+            getattr(record, column.key) for record in row for column in record.__table__.columns
+        )
+
+    initial = resolution_state(rows[0])
+    if (
+        incident.incident_type != "BROKEN_LINK"
+        or incident.incident_state != "RESOLVED"
+        or incident.affected_object_type != "asset_links"
+        or incident.resolved_at is None
+        or incident.resolved_at < incident.opened_at
+        or incident.resolved_by_job_id is None
+        or incident.workflow_id is None
+    ):
+        raise VariantLinkVerificationError("expected a resolved variant link incident")
+
+    if (
+        workflow.shop_id != incident.shop_id
+        or opening.workflow_id != workflow.id
+        or opening.id == job.id
+        or job.workflow_id != workflow.id
+        or job.job_type != "LinkVerificationJob"
+        or job.owner_agent_id != "A09"
+        or job.object_type != "incidents"
+        or job.object_id != incident.id
+        or job.allowed_mode != AutonomyMode.SIMULATION
+        or job.side_effect_class != SideEffectClass.EXTERNAL_READ
+        or job.status != JobStatus.SUCCEEDED
+        or job.attempt < 1
+        or job.success_contract != {"output_model": "IncidentResult"}
+        or job.updated_at != incident.resolved_at
+    ):
+        raise VariantLinkVerificationError("incident does not identify a simulation resolution job")
+
+    if (
+        run.agent_id != "A09"
+        or run.status != AgentRunStatus.SUCCESS
+        or run.error is not None
+        or not incident.opened_at <= run.started_at <= incident.resolved_at
+        or run.completed_at != incident.resolved_at
+    ):
+        raise VariantLinkVerificationError("resolution run does not match the incident timeline")
+
+    result = IncidentResult.model_validate_json(dumps(run.output["incident_result"]))
+    if (
+        result.status != "RESOLVED"
+        or job.input.get("resolution_result_id") != str(result.result_id)
+        or result.incident_id != incident.id
+        or result.incident_type != incident.incident_type
+        or result.affected_object_type != incident.affected_object_type
+        or result.affected_object_id != incident.affected_object_id
+        or result.opening_job_id != incident.opened_by_job_id
+        or result.opened_at != incident.opened_at
+        or result.resolution_job_id != job.id
+        or result.resolved_at != incident.resolved_at
+    ):
+        raise VariantLinkVerificationError("resolution result does not match the stored incident")
+
+    if affected.variant_id is None:
+        raise VariantLinkVerificationError("incident does not identify a variant delivery link")
+    verification = await _verify(
+        session, publication_job_id, evidence_root.resolve(), target_variant_id=affected.variant_id
+    )
+    (link,) = verification.variants
+    current = (await session.execute(statement)).tuples().all()
+    if len(current) != 1 or not strict_json_equal(resolution_state(current[0]), initial):
+        raise VariantLinkVerificationError("incident evidence changed during verification")
+    if (
+        verification.workflow_id != workflow.id
+        or verification.build_version != result.affected_version
+        or affected.id != uuid5(link.variant_id, "simulation-delivery-link")
+        or affected.link_reference != link.link_fingerprint
+        or affected.created_at > incident.opened_at
+    ):
+        raise VariantLinkVerificationError("fresh observation does not match the incident link")
+    return SimulationIncidentLinkVerification(
+        incident_id=incident.id,
+        affected_link_id=affected.id,
+        resolution_job_id=job.id,
+        resolution_run_id=run.id,
+        resolution_result_id=result.result_id,
+        resolved_at=incident.resolved_at,
+        publication_job_id=verification.job_id,
+        build_result_id=verification.build_result_id,
+        manifest_sha256=verification.manifest_sha256,
+        link=link,
     )

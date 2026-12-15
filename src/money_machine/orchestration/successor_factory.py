@@ -48,6 +48,7 @@ from money_machine.orchestration.variant_successor import (
 )
 
 if TYPE_CHECKING:
+    from money_machine.application.simulated_delivery_package import SimulatedDeliveryPackage
     from money_machine.config.settings import WorkflowJobDefinition, WorkflowsConfig
     from money_machine.domain.models.product_spec import ProductSpec
     from money_machine.persistence.tables import Job
@@ -108,6 +109,103 @@ class SuccessorFactory:
 
     def __init__(self, uow: UnitOfWork) -> None:
         self.uow = uow
+
+    async def dispatch_simulated_publication(
+        self,
+        *,
+        run_id: UUID,
+        package: SimulatedDeliveryPackage,
+        evidence_root: Path,
+        preflight_at: datetime,
+    ) -> UUID:
+        """Stage only the exact, verified simulation preflight's publication successor."""
+        from money_machine.application.simulated_delivery_package import admit_simulated_preflight
+        from money_machine.application.simulated_publication import bind_fixture_draft
+        from money_machine.domain.services.publication_attribution import (
+            PUBLICATION_IDEMPOTENCY_PREFIX,
+            PUBLICATION_JOB_TYPE,
+        )
+        from money_machine.persistence.tables import IdempotencyRecord, Job, JobDependency
+
+        definition = _job_definition(PUBLICATION_JOB_TYPE)
+        if (
+            load_event_successor_map().get(EventName.PREFLIGHT_PASSED) != [PUBLICATION_JOB_TYPE]
+            or definition.owner_agent_id != "A13"
+            or definition.side_effect_class != "EXTERNAL_WRITE"
+            or definition.retry_class != "RECONCILE_FIRST"
+            or "simulation" not in definition.allowed_modes
+        ):
+            raise ValueError("invalid simulation publication route")
+        session = self.uow.session
+        async with session.begin_nested():
+            verdict = await admit_simulated_preflight(
+                session,
+                package=package,
+                evidence_root=evidence_root,
+                completed_at=preflight_at,
+                verify_only=True,
+            )
+            parent = await session.get_one(Job, verdict.job_id)
+            job_id = self._derive_successor_job_id(
+                workflow_id=parent.workflow_id,
+                parent_job_id=parent.id,
+                job_type=PUBLICATION_JOB_TYPE,
+            )
+            key = f"{PUBLICATION_IDEMPOTENCY_PREFIX}:{parent.object_id}"
+            if (
+                await session.scalar(
+                    select(Job.id).where(
+                        or_(
+                            Job.id == job_id,
+                            Job.idempotency_key == key,
+                            (Job.job_type == PUBLICATION_JOB_TYPE)
+                            & (Job.object_id == parent.object_id),
+                        )
+                    )
+                )
+                is not None
+                or await session.scalar(
+                    select(IdempotencyRecord.id).where(IdempotencyRecord.idempotency_key == key)
+                )
+                is not None
+            ):
+                raise ValueError("publication successor already exists")
+            provider_listing_id = await bind_fixture_draft(
+                session, run_id=run_id, parent=parent, evidence_root=evidence_root
+            )
+            session.add(
+                Job(
+                    id=job_id,
+                    workflow_id=parent.workflow_id,
+                    job_type=PUBLICATION_JOB_TYPE,
+                    object_type="listing_versions",
+                    object_id=parent.object_id,
+                    owner_agent_id=definition.owner_agent_id,
+                    status="PENDING",
+                    input={
+                        "parent_job_id": str(parent.id),
+                        "listing_version_id": str(parent.object_id),
+                        "provider_listing_id": provider_listing_id,
+                        "package_sha256": package.package_sha256,
+                        "run_id": str(run_id),
+                    },
+                    success_contract={"output_model": definition.output_contracts[0]},
+                    scheduled_at=preflight_at,
+                    attempt=0,
+                    max_attempts=3,
+                    idempotency_key=key,
+                    side_effect_class=definition.side_effect_class,
+                    retry_class=definition.retry_class,
+                    allowed_mode="simulation",
+                    version=1,
+                )
+            )
+            await session.flush()
+            session.add(
+                JobDependency(job_id=job_id, depends_on_job_id=parent.id, satisfied_at=preflight_at)
+            )
+            await session.flush()
+            return job_id
 
     async def dispatch_dedupe_pass(
         self,
@@ -1638,6 +1736,17 @@ class SuccessorFactory:
         """One stable id for a product-scoped job, independent of workflow and parent."""
         digest = sha256(f"{product_id}:{job_type}".encode()).digest()[:16]
         return UUID(bytes=digest)
+
+    @staticmethod
+    def is_simulated_publication(job_id: UUID, workflow_id: UUID, version_id: UUID) -> bool:
+        """Identify fixture successors even when their input pins are missing."""
+        from money_machine.domain.services.publication_attribution import PUBLICATION_JOB_TYPE
+
+        return job_id == SuccessorFactory._derive_successor_job_id(
+            workflow_id=workflow_id,
+            parent_job_id=uuid5(version_id, "simulation-preflight"),
+            job_type=PUBLICATION_JOB_TYPE,
+        )
 
     @staticmethod
     def _derive_successor_job_id(

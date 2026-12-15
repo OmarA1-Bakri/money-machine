@@ -56,6 +56,7 @@ from money_machine.persistence.tables import (
     ListingVersion,
     PreflightResult,
     Receipt,
+    Shop,
     WorkflowRun,
 )
 
@@ -569,7 +570,29 @@ async def _validated_target(session: AsyncSession, job: Job) -> tuple[ListingVer
     workflow = await session.get(WorkflowRun, job.workflow_id, populate_existing=True)
     if workflow is None or workflow.shop_id != listing.shop_id:
         raise PublicationRefused("SHOP_MISMATCH")
+    await _validate_fixture_draft(session, job, version, listing)
     return version, listing
+
+
+async def _validate_fixture_draft(
+    session: AsyncSession, job: Job, version: ListingVersion, listing: EtsyListing
+) -> None:
+    from money_machine.application.simulated_publication import fixture_draft_id
+    from money_machine.orchestration.successor_factory import SuccessorFactory
+
+    if not SuccessorFactory.is_simulated_publication(job.id, job.workflow_id, version.id):
+        return
+    shop = await session.get(Shop, listing.shop_id, populate_existing=True)
+    raw = job.input.get("run_id")
+    if not isinstance(raw, str) or shop is None or shop.name != f"fixture:{raw}":
+        raise PublicationRefused("DRAFT_MISMATCH")
+    try:
+        run_id = UUID(raw)
+    except ValueError as exc:
+        raise PublicationRefused("DRAFT_MISMATCH") from exc
+    pin = job.input.get("provider_listing_id")
+    if pin != listing.provider_listing_id or pin != str(fixture_draft_id(run_id, version.id)):
+        raise PublicationRefused("DRAFT_MISMATCH")
 
 
 async def _require_launch_ready(

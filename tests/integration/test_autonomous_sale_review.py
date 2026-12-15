@@ -1,6 +1,8 @@
 """Join synthetic Etsy reads to publication evidence and a real PostgreSQL build."""
 
+import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
@@ -16,6 +18,10 @@ from money_machine.application.autonomous_sale_review import (
 )
 from money_machine.application.build_provenance import BuildProvenanceReason
 from money_machine.application.etsy_sale_review import SyntheticBuyerAssessment
+from money_machine.application.simulated_delivery_package import (
+    SimulatedDeliveryPackage,
+    admit_simulated_preflight,
+)
 from money_machine.domain.enums import AutonomyMode
 from money_machine.domain.services.publication_attribution import (
     PublicationActor,
@@ -81,7 +87,9 @@ def _shifted_refund(adjustment_id: int, merchandise: int, tax: int) -> dict[str,
     return refund
 
 
-async def _synthetic_interval(session: AsyncSession, build: SeededBuild) -> PublicationInterval:
+async def _synthetic_interval(
+    session: AsyncSession, build: SeededBuild | SimulatedDeliveryPackage
+) -> PublicationInterval:
     """Use LIVE-shaped synthetic evidence to exercise the structural resolver."""
     listing_id = build.identity.listing_id
     shop_id = await session.scalar(
@@ -98,7 +106,9 @@ async def _synthetic_interval(session: AsyncSession, build: SeededBuild) -> Publ
     )
     await session.commit()
 
-    interval = _interval(version=build.identity, active_from=_OPENING_AT)
+    interval = _interval(
+        version=build.identity, active_from=_OPENING_AT, active_until=_CUTOFF + timedelta(days=1)
+    )
     qa = interval.qa
     preflight = interval.preflight
     effect = interval.effect
@@ -416,3 +426,67 @@ async def test_refuses_unknown_buyer_and_fixture_build(
     assert await _review(session, _transport(), interval) == SimulatedAutonomousSaleRefusal(
         BuildProvenanceReason.FIXTURE_EXECUTION
     )
+
+
+async def exercise_staged_sale(
+    session: AsyncSession,
+    delivery: SimulatedDeliveryPackage,
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = sys.modules[__name__]
+    start = delivery.qa_at
+    for field, seconds in (
+        ("_QA_AT", 0),
+        ("_PREFLIGHT_AT", 1),
+        ("_EFFECT_AT", 2),
+        ("_PUBLICATION_JOB_AT", 3),
+        ("_OPENING_AT", 4),
+    ):
+        monkeypatch.setattr(module, field, start + timedelta(seconds=seconds))
+    purchase = start + timedelta(minutes=1)
+    monkeypatch.setattr(module, "_SHIFT", int(purchase.timestamp()) - CREATED)
+    monkeypatch.setattr(module, "_CUTOFF", purchase + timedelta(seconds=30))
+    saved = await admit_simulated_preflight(
+        session, package=delivery, evidence_root=root, completed_at=_PREFLIGHT_AT
+    )
+    interval = await _synthetic_interval(session, delivery)
+    assert interval.preflight is not None
+    bound = interval.model_copy(
+        update={
+            "preflight": interval.preflight.model_copy(update={"preflight_result_id": saved.id})
+        }
+    )
+
+    async def review(candidate: PublicationInterval):
+        return await review_autonomous_sale(
+            session,
+            EtsySalesReader(_transport(), mode="simulation"),
+            SHOP,
+            RECEIPT,
+            cutoff=_CUTOFF,
+            buyer_assessment=BUYER_ASSESSMENT,
+            synthetic_intervals=[candidate],
+            delivery_package=delivery,
+            evidence_root=root,
+        )
+
+    result = await review(bound)
+    assert isinstance(result, SimulatedAutonomousSaleRefusal)
+    assert result.reason is BuildProvenanceReason.MOCK_EXECUTION
+    assert result.delivery_package == delivery
+    assert result.real_revenue_proven is False
+    mismatch = SimulatedAutonomousSaleRefusal(SaleJoinRefusalReason.DELIVERY_PACKAGE_MISMATCH)
+    assert await review(interval) == mismatch
+    assert await _review(session, _transport(), bound) == mismatch
+    artifact = await session.get_one(t.Artifact, delivery.delivery_id)
+    version = await session.get_one(t.ListingVersion, delivery.identity.listing_version_id)
+    job = await session.get_one(t.Job, version.producing_job_id)
+    labels = version.rule_version, job.job_type
+    version.rule_version, job.job_type = "other", "other"
+    await session.flush()
+    assert await _review(session, _transport(), bound) == mismatch
+    version.rule_version, job.job_type = labels
+    await session.flush()
+    (root / artifact.storage_reference).write_bytes(b"changed")
+    assert await review(bound) == mismatch

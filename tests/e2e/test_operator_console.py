@@ -10,9 +10,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Callable, Generator, Iterator
@@ -23,7 +25,7 @@ from urllib.parse import urlencode
 
 import httpx
 import pytest
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
 
 ROUTES = [
     ("/", "now"),
@@ -67,6 +69,7 @@ class FixtureReread:
 
 def _assert_port_free(port: int) -> None:
     with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             probe.bind(("127.0.0.1", port))
         except OSError as error:
@@ -206,11 +209,15 @@ def _wait_for(url: str, process: subprocess.Popen[bytes], log: Path) -> None:
         if process.poll() is not None:
             raise RuntimeError(f"Console test service exited: {log.read_text()}")
         try:
-            if httpx.get(url, timeout=2).status_code == 200:
-                return
-        except httpx.TransportError:
-            pass
-        time.sleep(0.2)
+            response = httpx.get(url, timeout=httpx.Timeout(240, connect=2), trust_env=False)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            time.sleep(0.2)
+            continue
+        except httpx.TransportError as error:
+            raise RuntimeError(f"Console test request failed: {log.read_text()}") from error
+        if response.status_code == 200:
+            return
+        raise RuntimeError(f"Console test returned HTTP {response.status_code}: {log.read_text()}")
     raise RuntimeError(f"Console test service did not become ready: {log.read_text()}")
 
 
@@ -251,7 +258,6 @@ def operator_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Operato
         "API_BASE_URL": "http://127.0.0.1:8100",
         "NEXT_TELEMETRY_DISABLED": "1",
     }
-    processes: list[subprocess.Popen[bytes]] = []
     asyncio.run(_database_action(admin, name))
     try:
         migrated = subprocess.run(
@@ -274,12 +280,43 @@ def operator_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Operato
         assert seeded.returncode == 0, seeded.stdout + seeded.stderr
         ids: dict[str, str] = json.loads(seeded.stdout)
         assert ids["run_id"] == run_id
+        with serve_operator_stack(database_url, run_id, output, ids) as stack:
+            yield stack
+    finally:
+        asyncio.run(_database_action(admin, name, drop=True))
+
+
+@contextmanager
+def serve_operator_stack(
+    database_url: str, run_id: str, output: Path, ids: dict[str, str]
+) -> Generator[OperatorStack]:
+    """Serve an already committed run without migrating or seeding a second database."""
+    _assert_port_free(8100)
+    _assert_port_free(3100)
+    root = Path(__file__).resolve().parents[2]
+    web = output / "web"
+    shutil.copytree(
+        root / "apps/web",
+        web,
+        ignore=shutil.ignore_patterns("node_modules", ".next", "*.tsbuildinfo", ".env*"),
+    )
+    (web / "node_modules").symlink_to(root / "apps/web/node_modules", target_is_directory=True)
+    environment = {
+        **os.environ,
+        "APP_ENV": "test",
+        "MONEY_MACHINE_DATABASE_URL": database_url,
+        "MONEY_MACHINE_RUN_ID": run_id,
+        "MONEY_MACHINE_EVIDENCE_ROOT": str(output),
+        "API_BASE_URL": "http://127.0.0.1:8100",
+        "NEXT_TELEMETRY_DISABLED": "1",
+    }
+    processes: list[subprocess.Popen[bytes]] = []
+    try:
         for command, filename, url in [
             (
                 [
-                    "uv",
-                    "run",
-                    "--frozen",
+                    sys.executable,
+                    "-m",
                     "uvicorn",
                     "money_machine.api.main:app",
                     "--host",
@@ -292,10 +329,10 @@ def operator_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Operato
             ),
             (
                 [
-                    "pnpm",
-                    "--filter",
-                    "@money-machine/web",
+                    "node",
+                    "node_modules/next/dist/bin/next",
                     "dev",
+                    "--webpack",
                     "--hostname",
                     "127.0.0.1",
                     "--port",
@@ -309,7 +346,7 @@ def operator_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Operato
             with log.open("wb") as stream:
                 process = subprocess.Popen(
                     command,
-                    cwd=root,
+                    cwd=web if filename == "web.log" else root,
                     env=environment,
                     stdout=stream,
                     stderr=subprocess.STDOUT,
@@ -334,11 +371,10 @@ def operator_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Operato
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=5)
-        asyncio.run(_database_action(admin, name, drop=True))
 
 
 @contextmanager
-def _browser_page() -> Generator[Page]:
+def browser_page() -> Generator[Page]:
     with sync_playwright() as playwright:
         executable = os.environ.get("MONEY_MACHINE_BROWSER_EXECUTABLE")
         browser = playwright.chromium.launch(
@@ -354,7 +390,7 @@ def _browser_page() -> Generator[Page]:
 
 @pytest.fixture
 def operator_page() -> Iterator[Page]:
-    with _browser_page() as page:
+    with browser_page() as page:
         yield page
 
 
@@ -366,9 +402,10 @@ def test_all_routes_show_run_records(
     api_url = operator_stack.api_url
     run_id = operator_stack.run_id
     query = urlencode({"run_id": run_id})
-    operator_page.goto(f"{web_url}{route}?{query}", wait_until="networkidle")
-    main = operator_page.locator("main").inner_text()
-    assert run_id in main
+    operator_page.goto(f"{web_url}{route}?{query}", wait_until="commit")
+    main_locator = operator_page.locator("main")
+    expect(main_locator).to_contain_text(run_id, timeout=30_000)
+    main = main_locator.inner_text()
     response = httpx.get(f"{api_url}/operator/{view}?{query}")
     assert response.status_code == 200
     envelope = response.json()
@@ -400,9 +437,9 @@ def test_fresh_fixture_workflow_is_proven_by_browser_api_and_database(
     listing_version_id = operator_stack.ids["listing_version_id"]
     query = urlencode({"run_id": run_id})
 
-    with _browser_page() as page:
-        page.goto(f"{operator_stack.web_url}/?{query}", wait_until="networkidle")
-        assert run_id in page.locator("main").inner_text()
+    with browser_page() as page:
+        page.goto(f"{operator_stack.web_url}/?{query}", wait_until="commit")
+        expect(page.locator("main")).to_contain_text(run_id, timeout=30_000)
         now_card = page.locator(f'article.record-card[data-record-id="{product_id}"]')
         assert now_card.count() == 1
         assert product_id in now_card.inner_text()
@@ -422,8 +459,8 @@ def test_fresh_fixture_workflow_is_proven_by_browser_api_and_database(
         assert now_items[0]["product_id"] == product_id
         assert now_items[0]["listing_version_id"] == listing_version_id
 
-        page.goto(f"{operator_stack.web_url}/shop?{query}", wait_until="networkidle")
-        assert run_id in page.locator("main").inner_text()
+        page.goto(f"{operator_stack.web_url}/shop?{query}", wait_until="commit")
+        expect(page.locator("main")).to_contain_text(run_id, timeout=30_000)
         shop_card = page.locator(f'article.record-card[data-record-id="{listing_version_id}"]')
         assert shop_card.count() == 1
         assert product_id in shop_card.inner_text()

@@ -1,4 +1,4 @@
-"""Write a bounded, metadata-only resume checkpoint for agent sessions."""
+"""Write or verify a bounded, metadata-only resume checkpoint for agent sessions."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,7 +44,9 @@ def _file_sha256(path: Path | None) -> str | None:
 
 def build_checkpoint(arguments: argparse.Namespace) -> dict[str, object]:
     repo = arguments.repo.resolve()
-    dirty_status = _git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    dirty_status = _git(
+        repo, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"
+    )
     dirty_entries = [
         entry for entry in dirty_status.split(b"\0") if len(entry) >= 3 and entry[2:3] == b" "
     ]
@@ -68,6 +71,7 @@ def build_checkpoint(arguments: argparse.Namespace) -> dict[str, object]:
         "candidate_manifest_sha256": _file_sha256(arguments.candidate_manifest),
         "running_command_sha256": _sha256_text(arguments.running_command),
         "next_command_sha256": _sha256_text(arguments.next_command),
+        "worker_owner_sha256": _sha256_text(arguments.worker_owner),
     }
     return checkpoint
 
@@ -89,6 +93,54 @@ def write_atomic(path: Path, payload: bytes) -> None:
         raise
 
 
+def verify_resume(arguments: argparse.Namespace) -> int:
+    try:
+        with arguments.output.open("rb") as source:
+            payload = source.read(MAX_CHECKPOINT_BYTES + 1)
+        if len(payload) > MAX_CHECKPOINT_BYTES:
+            raise ValueError("checkpoint exceeds the size limit")
+        if _sha256_bytes(payload) != arguments.verify_resume:
+            raise ValueError("checkpoint digest differs from the retained digest")
+        try:
+            retained = json.loads(payload)
+        except (ValueError, RecursionError):
+            raise ValueError("checkpoint JSON is invalid") from None
+        if not isinstance(retained, dict):
+            raise ValueError("checkpoint must be a JSON object")
+        missing = [
+            f"--{name.replace('_', '-')}"
+            for name in ("session", "gate", "candidate_manifest", "next_command", "worker_owner")
+            if not str(getattr(arguments, name) or "").strip()
+        ]
+        if missing:
+            raise ValueError(f"current inputs required: {', '.join(missing)}")
+        current = build_checkpoint(arguments)
+        mismatches = [
+            key
+            for key, value in current.items()
+            if key != "generated_at"
+            and (
+                key not in retained
+                or type(retained[key]) is not type(value)
+                or retained[key] != value
+            )
+        ]
+        if mismatches:
+            raise ValueError(f"binding mismatch: {', '.join(mismatches)}")
+    except (OSError, subprocess.CalledProcessError):
+        print(
+            "Resume verification refused: unable to read checkpoint or current bindings",
+            file=sys.stderr,
+        )
+        return 1
+    except ValueError as exc:
+        print(f"Resume verification refused: {exc}", file=sys.stderr)
+        return 1
+
+    print("Resume bindings match. Current authority and holds still apply.")
+    return 0
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
@@ -98,11 +150,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--candidate-manifest", type=Path)
     parser.add_argument("--running-command")
     parser.add_argument("--next-command")
+    parser.add_argument(
+        "--worker-owner",
+        help="current worker owner identifier or explicit idle label, stored as a hash",
+    )
+    parser.add_argument(
+        "--verify-resume",
+        metavar="RETAINED_SHA256",
+        help="compare --output with the retained file digest and current bindings without writing",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     arguments = parse_args()
+    if arguments.verify_resume is not None:
+        return verify_resume(arguments)
     checkpoint = build_checkpoint(arguments)
     payload = (json.dumps(checkpoint, sort_keys=True, separators=(",", ":")) + "\n").encode()
     write_atomic(arguments.output, payload)

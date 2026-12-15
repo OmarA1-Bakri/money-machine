@@ -4,7 +4,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Literal
+from uuid import uuid5
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +22,11 @@ from money_machine.application.etsy_sale_review import (
     SimulatedSaleReview,
     SyntheticBuyerAssessment,
     review_etsy_sale,
+)
+from money_machine.application.simulated_delivery_package import (
+    RULE,
+    SimulatedDeliveryPackage,
+    admit_simulated_preflight,
 )
 from money_machine.domain.services.publication_attribution import (
     AttributedPublication,
@@ -40,6 +47,7 @@ class SaleJoinRefusalReason(StrEnum):
     PUBLICATION_EVIDENCE_MISSING = "PUBLICATION_EVIDENCE_MISSING"
     QA_NOT_READY_AT_PUBLICATION = "QA_NOT_READY_AT_PUBLICATION"
     VERSION_NOT_READY_AT_PUBLICATION = "VERSION_NOT_READY_AT_PUBLICATION"
+    DELIVERY_PACKAGE_MISMATCH = "DELIVERY_PACKAGE_MISMATCH"
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +57,7 @@ class SimulatedAutonomousSaleReview:
     sale: SimulatedSaleReview
     publication: AttributedPublication
     build: BuildProvenanceInspection
+    delivery_package: SimulatedDeliveryPackage | None = None
     mode: Literal["simulation"] = field(default="simulation", init=False)
     real_revenue_proven: Literal[False] = field(default=False, init=False)
 
@@ -63,6 +72,7 @@ class SimulatedAutonomousSaleRefusal:
         | BuildProvenanceReason
     )
     reader_code: str | None = None
+    delivery_package: SimulatedDeliveryPackage | None = None
     mode: Literal["simulation"] = field(default="simulation", init=False)
     real_revenue_proven: Literal[False] = field(default=False, init=False)
 
@@ -76,6 +86,8 @@ async def review_autonomous_sale(
     cutoff: datetime,
     synthetic_intervals: Sequence[PublicationInterval],
     buyer_assessment: SyntheticBuyerAssessment | None = None,
+    delivery_package: SimulatedDeliveryPackage | None = None,
+    evidence_root: Path | None = None,
 ) -> SimulatedAutonomousSaleReview | SimulatedAutonomousSaleRefusal:
     """Review one synthetic snapshot against persisted listing and build identities.
 
@@ -124,10 +136,6 @@ async def review_autonomous_sale(
     if isinstance(publication, PublicationRefusal):
         return SimulatedAutonomousSaleRefusal(publication.code)
 
-    build = await inspect_build_provenance(session, publication.version)
-    if build.lineage is None:
-        return SimulatedAutonomousSaleRefusal(build.reason)
-
     bound = [
         interval
         for interval in synthetic_intervals
@@ -141,6 +149,53 @@ async def review_autonomous_sale(
     effect = interval.effect
     if qa is None or preflight is None or effect is None:
         return SimulatedAutonomousSaleRefusal(SaleJoinRefusalReason.PUBLICATION_EVIDENCE_MISSING)
+    staged = await session.scalar(
+        select(t.ListingVersion.id)
+        .join(t.Job, t.Job.id == t.ListingVersion.producing_job_id)
+        .where(
+            (t.ListingVersion.rule_version == RULE)
+            | (t.Job.job_type == "SimulationDelivery_render")
+            | t.Job.input["publication_job_id"].astext.is_not(None)
+            | select(t.PreflightResult.id)
+            .where(
+                t.PreflightResult.id
+                == uuid5(
+                    uuid5(publication.version.listing_version_id, "simulation-preflight"), "pass"
+                ),
+                t.PreflightResult.listing_version_id == t.ListingVersion.id,
+            )
+            .exists()
+        )
+        .where(t.ListingVersion.id == publication.version.listing_version_id)
+        .execution_options(autoflush=False)
+    )
+    if staged is not None or delivery_package is not None or evidence_root is not None:
+        refusal = SimulatedAutonomousSaleRefusal(SaleJoinRefusalReason.DELIVERY_PACKAGE_MISMATCH)
+        if (
+            delivery_package is None
+            or evidence_root is None
+            or delivery_package.identity != publication.version
+            or delivery_package.qa_at != qa.completed_at
+        ):
+            return refusal
+        try:
+            with session.no_autoflush:
+                saved = await admit_simulated_preflight(
+                    session,
+                    package=delivery_package,
+                    evidence_root=evidence_root,
+                    completed_at=preflight.completed_at,
+                    verify_only=True,
+                )
+        except (ValueError, OSError):
+            return refusal
+        if saved.id != preflight.preflight_result_id:
+            return refusal
+
+    build = await inspect_build_provenance(session, publication.version)
+    if build.lineage is None:
+        return SimulatedAutonomousSaleRefusal(build.reason, delivery_package=delivery_package)
+
     if build.lineage.qa_completed_at != qa.completed_at:
         return SimulatedAutonomousSaleRefusal(SaleJoinRefusalReason.QA_NOT_READY_AT_PUBLICATION)
     if (
@@ -151,4 +206,4 @@ async def review_autonomous_sale(
         return SimulatedAutonomousSaleRefusal(
             SaleJoinRefusalReason.VERSION_NOT_READY_AT_PUBLICATION
         )
-    return SimulatedAutonomousSaleReview(sale, publication, build)
+    return SimulatedAutonomousSaleReview(sale, publication, build, delivery_package)
