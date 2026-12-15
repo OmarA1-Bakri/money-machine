@@ -8,15 +8,22 @@ from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from money_machine.agents.implementations.notion_fact_ledger import ObservedFixtureProduct
+from money_machine.agents.implementations.notion_qa import dashboard_formula_expressions
 from money_machine.application.simulated_delivery_package import (
     SimulatedDeliveryPackage,
     admit_simulated_preflight,
     execute_delivery_qa,
     render_simulated_delivery_package,
     stage_simulated_delivery_package,
+)
+from money_machine.application.variant_link_verification import (
+    SimulationVariantLinkVerification,
+    verify_simulation_delivery_source,
 )
 from money_machine.persistence import tables as t
 from tests.integration.test_autonomous_sale_review import exercise_staged_sale
@@ -158,8 +165,72 @@ async def test_strict_preflight_time(
         )
 
 
+async def test_delivery_preserves_verified_primary_manifest(
+    session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    released_variant: ReleasedVariant,
+    pending_publication: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from money_machine.application import simulated_delivery_package as module
+
+    parent = await session.get_one(t.Job, released_variant.job_id)
+    manifest_id = UUID(parent.input["artifact_id"])
+    manifest = await session.get_one(t.Artifact, manifest_id)
+    assert manifest.logical_role == "primary_build_manifest"
+    verified = manifest.sha256
+    replacement = sha256(b"competing update").hexdigest()
+    assert replacement != verified
+    await session.commit()
+    blocked: list[UUID] = []
+
+    async def compete(
+        db: AsyncSession, *, job_id: UUID, evidence_root: Path
+    ) -> tuple[SimulationVariantLinkVerification, ObservedFixtureProduct]:
+        result = await verify_simulation_delivery_source(
+            db, job_id=job_id, evidence_root=evidence_root
+        )
+        with pytest.raises(DBAPIError) as failure:
+            async with session_factory.begin() as writer:
+                await writer.execute(text("SET LOCAL lock_timeout = '500ms'"))
+                changed = await writer.scalar(
+                    update(t.Artifact)
+                    .where(t.Artifact.id == manifest_id, t.Artifact.sha256 == verified)
+                    .values(sha256=replacement)
+                    .returning(t.Artifact.id)
+                )
+                assert changed == manifest_id
+        assert getattr(failure.value.orig, "sqlstate", None) == "55P03"
+        assert "lock timeout" in str(failure.value.orig)
+        blocked.append(job_id)
+        return result
+
+    monkeypatch.setattr(module, "verify_simulation_delivery_source", compete)
+    start = released_variant.released_at
+    await render_simulated_delivery_package(
+        session,
+        job_id=pending_publication,
+        evidence_root=released_variant.evidence_root,
+        delivered_at=start + timedelta(seconds=1),
+        qa_at=start + timedelta(seconds=2),
+    )
+    await session.commit()
+    assert blocked == [pending_publication]
+    async with session_factory() as readback:
+        saved = await readback.get_one(t.Artifact, manifest_id)
+        assert saved.sha256 == verified
+        rows = (await readback.scalars(select(t.ProductFact))).all()
+        assert len(rows) == 10
+        assert {row.fact_value["provenance"]["primary_manifest_sha256"] for row in rows} == {
+            verified
+        }
+
+
 async def test_delivery_run_pins_and_retry(
-    session: AsyncSession, released_variant: ReleasedVariant, delivery: SimulatedDeliveryPackage
+    session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    released_variant: ReleasedVariant,
+    delivery: SimulatedDeliveryPackage,
 ) -> None:
     root = released_variant.evidence_root
     qa = await session.get_one(t.QaResult, delivery.identity.qa_result_id)
@@ -169,6 +240,158 @@ async def test_delivery_run_pins_and_retry(
     artifact = await session.get_one(t.Artifact, delivery.delivery_id)
     render = await session.get_one(t.AgentRun, artifact.producing_agent_run_id)
     assert render.agent_id == "A08" and render.id != run.id
+
+    async def saved_facts() -> dict[str, t.ProductFact]:
+        async with session_factory() as readback:
+            rows = await readback.scalars(
+                select(t.ProductFact).where(
+                    t.ProductFact.product_id == delivery.identity.product_id
+                )
+            )
+            return {row.fact_key: row for row in rows}
+
+    await session.commit()
+    facts = await saved_facts()
+    assert set(facts) == {
+        "page_count",
+        "hubs",
+        "databases",
+        "variants",
+        "colour_names",
+        "dashboard_outputs",
+        "supported_devices",
+        "secret_links",
+        "free_update_policy",
+        "build_version",
+    }
+    async with session_factory() as readback:
+        primary_qa = await readback.get_one(t.QaResult, delivery.primary_qa_result_id)
+        primary_run = (
+            await readback.scalars(select(t.AgentRun).where(t.AgentRun.job_id == primary_qa.job_id))
+        ).one()
+        primary_build = await readback.get_one(t.NotionBuild, primary_qa.build_id)
+        build_coverage = (
+            await readback.scalars(
+                select(t.QaResultArtifact).where(t.QaResultArtifact.qa_result_id == primary_qa.id)
+            )
+        ).one()
+        primary_manifest = await readback.get_one(t.Artifact, build_coverage.artifact_id)
+        variant_manifest = await readback.get_one(t.Artifact, released_variant.artifact_id)
+        variant_build = await readback.get_one(t.NotionBuild, released_variant.build_result_id)
+        assert primary_qa.outcome == "PASS" and primary_run.agent_id == "A09"
+        pdf = await readback.get_one(t.Artifact, delivery.delivery_id)
+        saved_render = await readback.get_one(t.AgentRun, pdf.producing_agent_run_id)
+        for member, owner, job_type in (
+            (primary_manifest, "A07", "ProductBuildJob"),
+            (variant_manifest, "A08", "VariantBuildJob"),
+            (pdf, "A08", "SimulationDelivery_render"),
+        ):
+            job = await readback.get_one(t.Job, member.producing_job_id)
+            producer = await readback.get_one(t.AgentRun, member.producing_agent_run_id)
+            assert job.workflow_id == released_variant.workflow_id
+            assert job.job_type == job_type and job.status == "SUCCEEDED"
+            assert job.owner_agent_id == producer.agent_id == owner
+            assert producer.job_id == job.id and producer.status == "SUCCESS"
+        assert primary_build.job_id == primary_manifest.producing_job_id
+        assert primary_build.agent_run_id == primary_manifest.producing_agent_run_id
+        assert variant_build.job_id == variant_manifest.producing_job_id == released_variant.job_id
+        assert (
+            variant_build.agent_run_id
+            == variant_manifest.producing_agent_run_id
+            == released_variant.agent_run_id
+        )
+        qa_job = await readback.get_one(t.Job, primary_run.job_id)
+        assert qa_job.owner_agent_id == "A09" and qa_job.job_type == "ProductQAJob"
+        assert qa_job.input["parent_job_id"] == str(primary_build.job_id)
+        variant_job = await readback.get_one(t.Job, variant_build.job_id)
+        assert variant_job.input["parent_job_id"] == str(qa_job.id)
+        assert variant_job.input["agent_run_id"] == str(primary_run.id)
+        assert variant_job.input["artifact_id"] == str(primary_manifest.id)
+        publication = await readback.get_one(t.Job, delivery.job_id)
+        assert publication.input["parent_job_id"] == str(variant_job.id)
+        render_job = await readback.get_one(t.Job, saved_render.job_id)
+        assert render_job.input["publication_job_id"] == str(publication.id)
+        assert saved_render.id != variant_build.agent_run_id
+        assert (
+            await readback.scalars(
+                select(t.ArtifactLineage.parent_artifact_id).where(
+                    t.ArtifactLineage.artifact_id == pdf.id
+                )
+            )
+        ).one() == variant_manifest.id
+        variants = []
+        links = []
+        for index, token in enumerate(released_variant.spec.palette_tokens, 1):
+            variant_id = uuid5(variant_build.id, f"variant:{token.name}")
+            variant = await readback.get_one(t.ProductVariant, variant_id)
+            link = (
+                await readback.scalars(
+                    select(t.AssetLink).where(t.AssetLink.variant_id == variant_id)
+                )
+            ).one()
+            target = f"https://fixture.notion.site/{variant_build.provider_object_references[f'variant_page_{index}']}"
+            assert link.link_reference == "sha256:" + sha256(target.encode()).hexdigest()
+            variants.append(
+                {"variant_id": str(variant.id), "name": variant.variant_name, "colour": token.hex}
+            )
+            links.append({"variant_id": str(variant.id), "fingerprint": link.link_reference})
+    assert len({link["fingerprint"] for link in links}) == len(links) == 3
+    provenance = {
+        "workflow_id": str(released_variant.workflow_id),
+        "spec_version": released_variant.spec.version,
+        "primary_job_id": str(primary_manifest.producing_job_id),
+        "primary_run_id": str(primary_manifest.producing_agent_run_id),
+        "primary_build_result_id": str(primary_build.id),
+        "primary_manifest_id": str(primary_manifest.id),
+        "primary_manifest_sha256": primary_manifest.sha256,
+        "primary_qa_job_id": str(primary_run.job_id),
+        "primary_qa_run_id": str(primary_run.id),
+        "primary_qa_result_id": str(primary_qa.id),
+        "variant_job_id": str(variant_manifest.producing_job_id),
+        "variant_run_id": str(variant_manifest.producing_agent_run_id),
+        "variant_build_result_id": str(variant_build.id),
+        "variant_manifest_id": str(variant_manifest.id),
+        "variant_manifest_sha256": variant_manifest.sha256,
+        "publication_job_id": str(delivery.job_id),
+        "render_run_id": str(saved_render.id),
+    }
+    formulas = dashboard_formula_expressions(released_variant.spec)
+    dashboard = ";".join(
+        [
+            f"{name}={formulas[name][1]}"
+            for name in (
+                "current_date",
+                "task_open_and_due_today",
+                "birthday_status",
+                "water_glasses_remaining",
+                "money_spent_today",
+            )
+        ]
+        + [f"sample:{kind}=SAMPLE {kind}" for kind in ("Tasks", "Events", "Finance", "Habits")]
+        + ["row=Weekly Planner"]
+    )
+    values = {
+        "page_count": 15,
+        "hubs": [f"Hub {index}" for index in range(1, 7)],
+        "databases": ["Tasks", "Events", "Habits", "Finance", "Meals", "Notes"],
+        "variants": variants,
+        "colour_names": ["Blue", "Green", "Purple"],
+        "dashboard_outputs": dashboard,
+        "supported_devices": "unverified",
+        "secret_links": links,
+        "free_update_policy": "not_configured",
+        "build_version": 1,
+    }
+    for key, row in facts.items():
+        assert row.spec_id == delivery.identity.spec_id
+        assert row.verification_job_id == render_job.id
+        assert row.verified_at == delivery.delivered_at
+        assert row.fact_value == {
+            "schema_version": 1,
+            "mode": "simulation",
+            "provenance": provenance,
+            "value": values[key],
+        }
 
     async def retry() -> SimulatedDeliveryPackage:
         return await stage_simulated_delivery_package(
@@ -180,6 +403,10 @@ async def test_delivery_run_pins_and_retry(
         )
 
     assert await retry() == delivery
+    await session.commit()
+    assert {key: (row.id, row.fact_value) for key, row in (await saved_facts()).items()} == {
+        key: (row.id, row.fact_value) for key, row in facts.items()
+    }
     for agent in (render, run):
         definition = await session.get_one(t.AgentDefinition, agent.agent_definition_id)
         prompt = await session.get_one(t.PromptVersion, agent.prompt_version_id)
@@ -206,6 +433,122 @@ async def test_delivery_run_pins_and_retry(
             package=delivery,
             evidence_root=root,
             completed_at=delivery.qa_at + timedelta(seconds=1),
+        )
+
+
+async def test_conflicting_product_facts_are_never_replaced(
+    session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    released_variant: ReleasedVariant,
+    pending_publication: UUID,
+) -> None:
+    start = released_variant.released_at
+    stage = partial(
+        stage_simulated_delivery_package,
+        job_id=pending_publication,
+        evidence_root=released_variant.evidence_root,
+        delivered_at=start + timedelta(seconds=1),
+        qa_at=start + timedelta(seconds=2),
+    )
+    seed_id = uuid5(pending_publication, "conflicting-product-fact")
+    session.add(
+        t.ProductFact(
+            id=seed_id,
+            product_id=released_variant.product_id,
+            spec_id=released_variant.spec.spec_id,
+            fact_key="page_count",
+            fact_value={"value": 999},
+            verified_at=start,
+            verification_job_id=released_variant.job_id,
+        )
+    )
+    await session.commit()
+    with pytest.raises(ValueError, match="simulation product facts mismatch"):
+        await stage(session)
+    await session.commit()
+    async with session_factory() as persisted:
+        seed = (await persisted.scalars(select(t.ProductFact))).one()
+        assert seed.id == seed_id and seed.fact_value == {"value": 999}
+        assert await persisted.scalar(select(t.ListingVersion.id)) is None
+        await persisted.delete(seed)
+        await persisted.commit()
+
+    delivery = await stage(session)
+    count = (
+        await session.scalars(select(t.ProductFact).where(t.ProductFact.fact_key == "page_count"))
+    ).one()
+    count.fact_value = {**count.fact_value, "value": 999}
+    await session.commit()
+    with pytest.raises(ValueError, match="simulation product facts mismatch"):
+        await stage(session)
+    await session.commit()
+    async with session_factory() as persisted:
+        changed = await persisted.get_one(t.ProductFact, count.id)
+        assert changed.fact_value["value"] == 999
+        await persisted.delete(changed)
+        await persisted.commit()
+
+    with pytest.raises(ValueError, match="simulation product facts mismatch"):
+        await stage(session)
+    with pytest.raises(ValueError, match="simulation product facts mismatch"):
+        await admit_simulated_preflight(
+            session,
+            package=delivery,
+            evidence_root=released_variant.evidence_root,
+            completed_at=start + timedelta(seconds=3),
+            verify_only=True,
+        )
+    await session.commit()
+    async with session_factory() as persisted:
+        assert len(list(await persisted.scalars(select(t.ProductFact.id)))) == 9
+        assert await persisted.get(t.ProductFact, count.id) is None
+        assert await persisted.scalar(select(t.PreflightResult.id)) is None
+
+
+async def test_failed_delivery_qa_rolls_back_render_and_facts(
+    session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    released_variant: ReleasedVariant,
+    pending_publication: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from money_machine.application import simulated_delivery_package as module
+
+    await verify_simulation_delivery_source(
+        session, job_id=pending_publication, evidence_root=released_variant.evidence_root
+    )
+    await session.commit()
+    async with session_factory() as persisted:
+        assert await persisted.scalar(select(t.ProductFact.id)) is None
+
+    async def reject_approval(
+        db: AsyncSession, package: SimulatedDeliveryPackage, root: Path
+    ) -> None:
+        assert root == released_variant.evidence_root
+        assert len(list(await db.scalars(select(t.ProductFact.id)))) == 10
+        assert await db.get(t.ListingVersion, package.identity.listing_version_id) is not None
+        raise ValueError("forced QA failure after render")
+
+    start = released_variant.released_at
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "execute_delivery_qa", reject_approval)
+        with pytest.raises(ValueError, match="forced QA failure after render"):
+            await stage_simulated_delivery_package(
+                session,
+                job_id=pending_publication,
+                evidence_root=released_variant.evidence_root,
+                delivered_at=start + timedelta(seconds=1),
+                qa_at=start + timedelta(seconds=2),
+            )
+    await session.commit()
+    async with session_factory() as persisted:
+        assert await persisted.scalar(select(t.ProductFact.id)) is None
+        assert await persisted.scalar(select(t.ListingVersion.id)) is None
+        assert (
+            await persisted.scalar(
+                select(t.Job.id).where(t.Job.job_type == "SimulationDelivery_render")
+            )
+            is None
         )
 
 

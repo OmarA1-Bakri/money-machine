@@ -7,17 +7,25 @@ from hashlib import sha256
 from json import dumps
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
-from uuid import uuid5
+from uuid import UUID, uuid5
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import aliased
 
+from money_machine.agents.implementations.notion_fact_ledger import (
+    ObservedFixtureProduct,
+    read_observed_fixture_product,
+)
 from money_machine.agents.implementations.notion_progress import ProviderFailure
+from money_machine.agents.implementations.simulated_product_qa import (
+    _parse_checkpoint as parse_aesthetics_evidence,  # pyright: ignore[reportPrivateUsage]
+)
 from money_machine.application.build_dispatch import strict_json_equal
 from money_machine.application.fixture_provider import COLLECTION_TYPES, encode, restore_probe
 from money_machine.application.variant_build_dispatch import verify_variant_build_completion
 from money_machine.application.variant_build_evidence import (
+    CHECKPOINT,
     MANIFEST_PREFIX,
     SNAPSHOT,
     fingerprint,
@@ -27,6 +35,7 @@ from money_machine.application.variant_build_evidence import (
 from money_machine.domain.enums import AgentRunStatus, AutonomyMode, JobStatus, SideEffectClass
 from money_machine.domain.events import EventName
 from money_machine.domain.models.portfolio import IncidentResult
+from money_machine.domain.models.product_spec import ProductSpec
 from money_machine.orchestration.successor_factory import SuccessorFactory
 from money_machine.orchestration.variant_successor import (
     completion_payload,
@@ -39,7 +48,6 @@ from money_machine.persistence import tables as t
 
 if TYPE_CHECKING:
     from datetime import datetime
-    from uuid import UUID
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -91,6 +99,16 @@ class SimulationVariantLinkVerification:
     artifact_id: UUID
     manifest_sha256: str
     variants: tuple[FixtureVariantLinkObservation, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedFixture:
+    links: SimulationVariantLinkVerification
+    spec: ProductSpec
+    page_ids: tuple[str, ...]
+    snapshot: bytes
+    checkpoint_path: Path
+    checkpoint_fingerprint: object
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,7 +239,9 @@ async def _require_handoff(
     return payload
 
 
-def _fixture_snapshot(root: Path, parent_id: UUID, run_id: UUID, artifact: t.Artifact) -> bytes:
+def _fixture_snapshot(
+    root: Path, parent_id: UUID, run_id: UUID, artifact: t.Artifact
+) -> tuple[bytes, Path, object]:
     directory = root / "a08-variants" / str(parent_id)
     manifest_path = directory / f"{MANIFEST_PREFIX}{run_id}.json"
     if directory.resolve() != directory or artifact.storage_reference != str(manifest_path):
@@ -235,7 +255,7 @@ def _fixture_snapshot(root: Path, parent_id: UUID, run_id: UUID, artifact: t.Art
         files.get(SNAPSHOT), fingerprint(snapshot)
     ):
         raise VariantLinkVerificationError("fixture snapshot changed during link verification")
-    return snapshot
+    return snapshot, directory / CHECKPOINT, files.get(CHECKPOINT)
 
 
 async def _observe_fixture_link(
@@ -301,6 +321,12 @@ async def verify_simulation_variant_links(
     This observation uses disposable in-memory fixtures. It makes no claim about
     live navigation, customer access, search indexing, or copying real page content.
     """
+    return (await _verify_fixture(session, job_id, evidence_root)).links
+
+
+async def _verify_fixture(
+    session: AsyncSession, job_id: UUID, evidence_root: Path
+) -> _VerifiedFixture:
     try:
         with session.no_autoflush:
             return await _verify(session, job_id, evidence_root.resolve())
@@ -311,9 +337,36 @@ async def verify_simulation_variant_links(
         ) from None
 
 
+async def verify_simulation_delivery_source(
+    session: AsyncSession, *, job_id: UUID, evidence_root: Path
+) -> tuple[SimulationVariantLinkVerification, ObservedFixtureProduct]:
+    try:
+        with session.no_autoflush:
+            fixture = await _verify(session, job_id, evidence_root.resolve(), delivery=True)
+        checkpoint = read_local(fixture.checkpoint_path)
+        if not strict_json_equal(fixture.checkpoint_fingerprint, fingerprint(checkpoint)):
+            raise VariantLinkVerificationError("fixture checkpoint changed during verification")
+        observed = read_observed_fixture_product(
+            restore_probe(fixture.snapshot),
+            parse_aesthetics_evidence(checkpoint),
+            fixture.spec,
+            fixture.page_ids,
+        )
+        return fixture.links, observed
+    except _OBSERVATION_FAILURES:
+        raise VariantLinkVerificationError(
+            "simulation delivery source could not be verified"
+        ) from None
+
+
 async def _verify(
-    session: AsyncSession, job_id: UUID, root: Path, *, target_variant_id: UUID | None = None
-) -> SimulationVariantLinkVerification:
+    session: AsyncSession,
+    job_id: UUID,
+    root: Path,
+    *,
+    target_variant_id: UUID | None = None,
+    delivery: bool = False,
+) -> _VerifiedFixture:
     candidate = await session.get_one(t.Job, job_id, populate_existing=True)
     pin = validate_publish_input(candidate.input)
     # Match dispatch lock order, then refresh the publication after obtaining its lock.
@@ -324,6 +377,13 @@ async def _verify(
     if validate_publish_input(successor.input) != pin:
         raise VariantLinkVerificationError("publication pins changed during verification")
     payload = await _require_handoff(session, successor, parent, pin)
+    if delivery:
+        await session.get_one(
+            t.Artifact,
+            UUID(parent.input["artifact_id"]),
+            populate_existing=True,
+            with_for_update={"read": True},
+        )
     build = await session.get_one(t.NotionBuild, pin.build_result_id, populate_existing=True)
     artifact = await session.get_one(t.Artifact, pin.artifact_id, populate_existing=True)
     completion = await verify_variant_build_completion(
@@ -345,7 +405,9 @@ async def _verify(
     # Completion readback already requires the exact persisted variant rows and link
     # fingerprints and refreshes the build and artifact above. Re-bind the bytes
     # used by this fixture exercise before making any further awaited calls.
-    snapshot = _fixture_snapshot(root, parent.id, completion.agent_run_id, artifact)
+    snapshot, checkpoint_path, checkpoint_fingerprint = _fixture_snapshot(
+        root, parent.id, completion.agent_run_id, artifact
+    )
     references = build.provider_object_references
     page_ids = tuple(
         references[f"variant_page_{index}"] for index in range(1, len(spec.palette_tokens) + 1)
@@ -365,7 +427,7 @@ async def _verify(
             variants.append(await _observe_fixture_link(snapshot, page_id, variant_id))
     if not variants:
         raise VariantLinkVerificationError("affected variant is outside the settled build")
-    return SimulationVariantLinkVerification(
+    links = SimulationVariantLinkVerification(
         job_id=successor.id,
         parent_job_id=parent.id,
         workflow_id=successor.workflow_id,
@@ -378,6 +440,9 @@ async def _verify(
         artifact_id=artifact.id,
         manifest_sha256=artifact.sha256,
         variants=tuple(variants),
+    )
+    return _VerifiedFixture(
+        links, spec, page_ids, snapshot, checkpoint_path, checkpoint_fingerprint
     )
 
 
@@ -485,9 +550,14 @@ async def _verify_incident(
 
     if affected.variant_id is None:
         raise VariantLinkVerificationError("incident does not identify a variant delivery link")
-    verification = await _verify(
-        session, publication_job_id, evidence_root.resolve(), target_variant_id=affected.variant_id
-    )
+    verification = (
+        await _verify(
+            session,
+            publication_job_id,
+            evidence_root.resolve(),
+            target_variant_id=affected.variant_id,
+        )
+    ).links
     (link,) = verification.variants
     current = (await session.execute(statement)).tuples().all()
     if len(current) != 1 or not strict_json_equal(resolution_state(current[0]), initial):

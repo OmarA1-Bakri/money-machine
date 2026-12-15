@@ -16,7 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from money_machine.agents.base import parse_system_prompt_reference
 from money_machine.agents.prompt_store import PromptStore
 from money_machine.application.build_dispatch import strict_json_equal
-from money_machine.application.variant_link_verification import verify_simulation_variant_links
+from money_machine.application.simulated_product_facts import save_or_verify_simulated_product_facts
+from money_machine.application.variant_link_verification import verify_simulation_delivery_source
 from money_machine.assets.pdf_objects import delivery_link_uris
 from money_machine.config.loader import load_yaml_model
 from money_machine.config.settings import AgentsConfig
@@ -192,13 +193,18 @@ async def _package(
     delivered_at, qa_at = delivered_at.astimezone(UTC), qa_at.astimezone(UTC)
     _require(delivered_at < qa_at)
     root = evidence_root.resolve(strict=True)
-    source = await verify_simulation_variant_links(session, job_id=job_id, evidence_root=root)
+    source, observed = await verify_simulation_delivery_source(
+        session, job_id=job_id, evidence_root=root
+    )
     parent = await session.get_one(t.Job, source.parent_job_id)
     primary = await session.get_one(t.QaResult, UUID(parent.input["qa_result_id"]))
     build = await session.get_one(t.NotionBuild, primary.build_id)
     variants = await session.get_one(t.NotionBuild, source.build_result_id)
     producer = await session.get_one(t.AgentRun, source.agent_run_id)
     reviewer = await session.get_one(t.AgentRun, UUID(parent.input["agent_run_id"]))
+    primary_manifest = await session.get_one(
+        t.Artifact, UUID(parent.input["artifact_id"]), populate_existing=True
+    )
     _require(reviewer.job_id == primary.job_id and producer.job_id == parent.id)
     product = await session.get_one(t.Product, source.product_id)
     _require(primary.completed_at <= parent.updated_at < delivered_at)
@@ -380,6 +386,32 @@ async def _package(
         (t.Artifact, t.Artifact.producing_job_id == key("render"), key("pdf")),
     ):
         _require(list(await session.scalars(select(model.id).where(predicate))) == [expected])
+    await save_or_verify_simulated_product_facts(
+        session,
+        source=source,
+        observed=observed,
+        provenance={
+            "workflow_id": str(source.workflow_id),
+            "spec_version": source.spec_version,
+            "primary_job_id": str(build.job_id),
+            "primary_run_id": str(build.agent_run_id),
+            "primary_build_result_id": str(build.id),
+            "primary_manifest_id": str(primary_manifest.id),
+            "primary_manifest_sha256": primary_manifest.sha256,
+            "primary_qa_job_id": str(primary.job_id),
+            "primary_qa_run_id": str(reviewer.id),
+            "primary_qa_result_id": str(primary.id),
+            "variant_job_id": str(source.parent_job_id),
+            "variant_run_id": str(source.agent_run_id),
+            "variant_build_result_id": str(source.build_result_id),
+            "variant_manifest_id": str(source.artifact_id),
+            "variant_manifest_sha256": source.manifest_sha256,
+            "publication_job_id": str(job_id),
+            "render_run_id": str(render.id),
+        },
+        render=render,
+        insert=insert,
+    )
     await _delivery_verdict(
         session,
         package,
