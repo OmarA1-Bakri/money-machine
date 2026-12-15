@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from collections.abc import Iterator
 from datetime import timedelta
 from hashlib import sha256
 from multiprocessing import get_context
@@ -51,9 +52,12 @@ from tests.integration.test_joined_staging import (
 from tests.integration.test_joined_staging import (
     verified_claim as verified_claim,
 )
+from tests.integration.test_simulated_qa_worker import EXECUTED_DEDUPE
 
 
-def _observe(url: str, root: Path, run: str, ids: dict[str, str], pdf: bytes) -> None:
+def _observe(
+    url: str, root: Path, run: str, ids: dict[str, str], pdf: bytes, jobs: list[dict[str, str]]
+) -> None:
     with serve_operator_stack(url, run, root, ids) as stack, browser_page() as page:
         page.context.tracing.start(snapshots=True)
         with httpx.Client(base_url=stack.api_url, timeout=15, trust_env=False) as client:
@@ -61,11 +65,7 @@ def _observe(url: str, root: Path, run: str, ids: dict[str, str], pdf: bytes) ->
             assert summary["run_id"] == run and summary["execution_mode"] == "fixture"
             for field in ("workflow_id", "product_id", "listing_version_id"):
                 assert summary[field] == ids[field]
-            assert {
-                "id": ids["job"],
-                "job_type": "PublishListingJob",
-                "status": "SUCCEEDED",
-            } in summary["jobs"]
+            assert all(job in summary["jobs"] for job in jobs)
             (artifact,) = summary["artifacts"]
             assert artifact["id"] == ids["artifact"] and artifact["byte_size"] == len(pdf)
             assert client.get(artifact["href"]).raise_for_status().content == pdf
@@ -89,6 +89,12 @@ def _observe(url: str, root: Path, run: str, ids: dict[str, str], pdf: bytes) ->
                 (item,) = [row for row in envelope["items"] if row["id"] == ids[key]]
                 for field in ("product_id", "listing_version_id"):
                     assert item[field] == ids[field] and ids[field] in card
+                if view == "now":
+                    job_list = page.get_by_role("list", name="Stored workflow jobs")
+                    for job in jobs:
+                        row = job_list.get_by_role("listitem").filter(has_text=job["id"])
+                        assert job["job_type"] in row.inner_text()
+                        assert row.locator(".state").inner_text() == job["status"]
             href = page.locator(".artifact-list a").get_attribute("href")
             assert href is not None
             assert href == f"/api/runs/{run}/artifacts/{ids['artifact']}"
@@ -106,11 +112,14 @@ def _observe(url: str, root: Path, run: str, ids: dict[str, str], pdf: bytes) ->
         with ZipFile(root / "operator.zip") as trace:
             network = trace.read("trace.network")
             assert f"/shop?run_id={run}".encode() in network
+            assert any(
+                all(job["id"].encode() in body for job in jobs)
+                for body in _trace_response_bodies(trace, f"{stack.web_url}/?run_id={run}")
+            ), "missing traced workflow page with the SQL job identities"
             _assert_trace_pdf(trace, stack.web_url + href, pdf)
 
 
-def _assert_trace_pdf(trace: ZipFile, url: str, pdf: bytes) -> None:
-    found = False
+def _trace_response_bodies(trace: ZipFile, url: str) -> Iterator[bytes]:
     for line in trace.read("trace.network").splitlines():
         event = json.loads(line)
         if event["type"] != "resource-snapshot":
@@ -123,9 +132,13 @@ def _assert_trace_pdf(trace: ZipFile, url: str, pdf: bytes) -> None:
         if 200 <= response["status"] < 300:
             resource = response["content"]["_file"]
             assert resource.startswith("resources/")
-            assert trace.read(resource) == pdf
-            found = True
-    assert found, "missing successful artifact response"
+            yield trace.read(resource)
+
+
+def _assert_trace_pdf(trace: ZipFile, url: str, pdf: bytes) -> None:
+    bodies = list(_trace_response_bodies(trace, url))
+    assert bodies, "missing successful artifact response"
+    assert all(body == pdf for body in bodies)
 
 
 def test_unrelated_trace_body(tmp_path: Path) -> None:
@@ -214,6 +227,7 @@ async def test_conflicting_export(
     assert not list(target.parent.parent.rglob("fixture-marketplace.json"))
 
 
+@pytest.mark.parametrize("claimed_qa", [EXECUTED_DEDUPE], indirect=True)
 async def test_joined_operator(
     run_id: UUID,
     delivery: SimulatedDeliveryPackage,
@@ -222,7 +236,7 @@ async def test_joined_operator(
     session_factory: async_sessionmaker[AsyncSession],
     migrated_url: str,
 ) -> None:
-    await exercise_joined_publication(run_id, delivery, tmp_path, session, session_factory)
+    jobs = await exercise_joined_publication(run_id, delivery, tmp_path, session, session_factory)
     async with session_factory() as read:
         version = await read.get_one(t.ListingVersion, delivery.identity.listing_version_id)
         product = await read.get_one(t.Product, version.product_id)
@@ -282,4 +296,4 @@ async def test_joined_operator(
             artifact=str(copy.id),
             job=str(receipt.job_id),
         )
-    await asyncio.to_thread(_observe, migrated_url, tmp_path, str(run_id), ids, pdf)
+    await asyncio.to_thread(_observe, migrated_url, tmp_path, str(run_id), ids, pdf, jobs)

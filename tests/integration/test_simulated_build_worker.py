@@ -272,11 +272,10 @@ async def test_leased_dedupe_never_builds_rejected_candidates(
         )
 
 
-async def test_leased_build_executes_from_committed_dedupe_and_dispatch_replay(
+async def execute_dedupe(
     session_factory: async_sessionmaker[AsyncSession],
     repository_root: Path,
-    tmp_path: Path,
-) -> None:
+) -> tuple[Candidate, AgentResult]:
     async with session_factory() as setup:
         candidate = await seed_dedupe(setup, "unexecuted")
         await seed(setup, repository_root=repository_root)
@@ -288,6 +287,12 @@ async def test_leased_build_executes_from_committed_dedupe_and_dispatch_replay(
     async with session_factory() as dedupe_worker:
         assert (await dedupe_worker.scalars(select(t.DedupeResult.id))).one_or_none() is None
         await assert_counts(dedupe_worker, 0)
+        assert (
+            await dedupe_worker.scalar(
+                select(t.AgentRun.id).where(t.AgentRun.job_id == candidate.parent_id)
+            )
+            is None
+        )
         claimed_at = datetime.now(UTC)
         dedupe_job = await claim_ready_job(
             dedupe_worker, worker_id=WORKER, now=claimed_at, lease_duration=LEASE
@@ -298,7 +303,15 @@ async def test_leased_build_executes_from_committed_dedupe_and_dispatch_replay(
         )
         assert dedupe is not None, "the canonical worker must execute the leased A06 job"
         assert (dedupe.agent_id, dedupe.status) == ("A06", "SUCCESS")
+    return candidate, dedupe
 
+
+async def test_leased_build_executes_from_committed_dedupe_and_dispatch_replay(
+    session_factory: async_sessionmaker[AsyncSession],
+    repository_root: Path,
+    tmp_path: Path,
+) -> None:
+    candidate, dedupe = await execute_dedupe(session_factory, repository_root)
     spec = candidate.spec
     build_jobs = select(t.Job).where(t.Job.job_type == "ProductBuildJob")
     qa_jobs = select(t.Job).where(t.Job.job_type == "ProductQAJob")

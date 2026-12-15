@@ -38,10 +38,12 @@ from tests.integration.test_simulated_build_worker import (
     LEASE,
     evidence_files,
     execute_build,
+    execute_dedupe,
     ready_build,
 )
 
 WORKER = "simulated-qa-worker"
+EXECUTED_DEDUPE = "executed-dedupe"
 
 
 @pytest.fixture
@@ -52,8 +54,18 @@ async def claimed_qa(
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
 ) -> tuple[UUID, UUID]:
-    _, build_job_id = await ready_build(session_factory, repository_root)
     condition = getattr(request, "param", None)
+    if condition == EXECUTED_DEDUPE:
+        candidate, _ = await execute_dedupe(session_factory, repository_root)
+        async with session_factory.begin() as session:
+            (build,) = await promote_due_jobs(session, now=datetime.now(UTC))
+            assert build.job_type == "ProductBuildJob"
+            assert build.workflow_id == candidate.spec.workflow_id
+            assert build.input["parent_job_id"] == str(candidate.parent_id)
+            build_job_id = build.id
+        condition = None
+    else:
+        _, build_job_id = await ready_build(session_factory, repository_root)
     build_fixture = simulated_product_build.build_primary_fixture
 
     async def build_with_defect(*args: Any, **kwargs: Any):

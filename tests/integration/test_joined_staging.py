@@ -14,6 +14,7 @@ from money_machine.application.simulated_delivery_package import (
     SimulatedDeliveryPackage,
     admit_simulated_preflight,
 )
+from money_machine.domain.events import EventName
 from money_machine.orchestration.dependency_resolver import promote_pending_to_ready
 from money_machine.orchestration.successor_factory import SuccessorFactory
 from money_machine.orchestration.workflows.publish_listing import (
@@ -42,6 +43,7 @@ from tests.integration.test_simulated_delivery_package import (
 from tests.integration.test_simulated_delivery_package import (
     verified_claim as verified_claim,
 )
+from tests.integration.test_simulated_qa_worker import EXECUTED_DEDUPE
 from tests.integration.test_simulated_sale_replay import exercise_sale_replay
 
 
@@ -138,6 +140,7 @@ async def test_draft_substitution(
         ).published_at is None
 
 
+@pytest.mark.parametrize("claimed_qa", [EXECUTED_DEDUPE], indirect=True)
 async def test_joined_publication(
     run_id: UUID,
     delivery: SimulatedDeliveryPackage,
@@ -148,13 +151,118 @@ async def test_joined_publication(
     await exercise_joined_publication(run_id, delivery, tmp_path, session, session_factory)
 
 
+async def read_joined_jobs(
+    read: AsyncSession, delivery: SimulatedDeliveryPackage, published: t.Job
+) -> list[dict[str, str]]:
+    version = delivery.identity
+    primary_qa = await read.get_one(t.QaResult, delivery.primary_qa_result_id)
+    build = await read.get_one(t.NotionBuild, version.build_id)
+    assert (primary_qa.build_id, primary_qa.outcome) == (build.id, "PASS")
+    assert (build.spec_id, build.product_id) == (version.spec_id, version.product_id)
+    build_job = await read.get_one(t.Job, build.job_id)
+    qa_job = await read.get_one(t.Job, primary_qa.job_id)
+    handoff = await read.get_one(t.Job, delivery.job_id)
+    variant_job = await read.get_one(t.Job, UUID(handoff.input["parent_job_id"]))
+    (dedupe_job, dedupe_run, verdict, event) = (
+        await read.execute(
+            select(t.Job, t.AgentRun, t.DedupeResult, t.Event)
+            .select_from(t.Job)
+            .join(t.AgentRun, t.AgentRun.job_id == t.Job.id)
+            .join(t.DedupeResult, t.DedupeResult.job_id == t.Job.id)
+            .join(t.Event, t.Event.job_id == t.Job.id)
+            .where(t.Job.workflow_id == published.workflow_id, t.Job.job_type == "DedupeJob")
+            .where(t.Event.event_name == EventName.DEDUPE_PASSED)
+        )
+    ).one()
+    assert (dedupe_job.object_id, verdict.spec_id, verdict.workflow_id, verdict.outcome) == (
+        version.spec_id,
+        version.spec_id,
+        published.workflow_id,
+        "PASS",
+    )
+    spec = await read.get_one(t.ProductSpec, version.spec_id)
+    assert spec.product_id == version.product_id
+    assert verdict.concept_fingerprint == spec.concept_fingerprint
+    assert (event.aggregate_type, event.aggregate_id, event.workflow_id) == (
+        "Job",
+        dedupe_job.id,
+        published.workflow_id,
+    )
+    assert dedupe_run.output["result_id"] == event.payload["result_id"] == str(verdict.id)
+    assert build_job.input["dedupe_result_id"] == str(verdict.id)
+    assert build_job.input["spec_id"] == variant_job.input["spec_id"] == str(spec.id)
+    assert variant_job.input["qa_result_id"] == str(primary_qa.id)
+    for parent, successor in zip(
+        (dedupe_job, build_job, qa_job), (build_job, qa_job, variant_job), strict=True
+    ):
+        assert successor.input["parent_job_id"] == str(parent.id)
+        dependency = (
+            await read.scalars(
+                select(t.JobDependency).where(t.JobDependency.job_id == successor.id)
+            )
+        ).one()
+        assert dependency.depends_on_job_id == parent.id and dependency.satisfied_at is not None
+
+    for job, agent, kind in (
+        (dedupe_job, "A06", "DedupeJob"),
+        (build_job, "A07", "ProductBuildJob"),
+        (qa_job, "A09", "ProductQAJob"),
+        (variant_job, "A08", "VariantBuildJob"),
+    ):
+        assert (job.job_type, job.owner_agent_id, job.status) == (kind, agent, "SUCCEEDED")
+        run = (await read.scalars(select(t.AgentRun).where(t.AgentRun.job_id == job.id))).one()
+        assert (run.agent_id, run.status) == (agent, "SUCCESS")
+        assert run.completed_at is not None and run.cost_usd in (None, 0)
+        if job.id == build_job.id:
+            assert run.id == build.agent_run_id
+        elif job.id == qa_job.id:
+            assert variant_job.input["agent_run_id"] == str(run.id)
+        elif job.id == variant_job.id:
+            assert handoff.input["agent_run_id"] == str(run.id)
+
+    pdf = await read.get_one(t.Artifact, delivery.delivery_id)
+    render = await read.get_one(t.Job, pdf.producing_job_id)
+    package_qa = await read.get_one(t.QaResult, version.qa_result_id)
+    check = await read.get_one(t.Job, package_qa.job_id)
+    assert package_qa.outcome == "PASS" and package_qa.build_id == build.id
+    assert (
+        render.input["publication_job_id"] == check.input["publication_job_id"] == str(handoff.id)
+    )
+    preflight = await read.get_one(t.Job, UUID(published.input["parent_job_id"]))
+    for job, kind in (
+        (render, "SimulationDelivery_render"),
+        (check, "SimulationDelivery_check"),
+        (preflight, "SimulationPreflight"),
+    ):
+        assert (job.job_type, job.status) == (kind, "SUCCEEDED")
+        assert job.input["package_sha256"] == delivery.package_sha256
+    assert (handoff.job_type, handoff.status) == ("VariantPublishJob", "PENDING")
+    assert await read.scalar(select(t.AgentRun.id).where(t.AgentRun.job_id == handoff.id)) is None
+    jobs = (
+        dedupe_job,
+        build_job,
+        qa_job,
+        variant_job,
+        handoff,
+        render,
+        check,
+        preflight,
+        published,
+    )
+    assert all(
+        job.workflow_id == published.workflow_id and job.allowed_mode == "simulation"
+        for job in jobs
+    )
+    return [dict(id=str(job.id), job_type=job.job_type, status=job.status) for job in jobs]
+
+
 async def exercise_joined_publication(
     run_id: UUID,
     delivery: SimulatedDeliveryPackage,
     tmp_path: Path,
     session: AsyncSession,
     session_factory: async_sessionmaker[AsyncSession],
-) -> None:
+) -> list[dict[str, str]]:
     version = delivery.identity.listing_version_id
     when = delivery.qa_at + timedelta(seconds=1)
     verdict = await admit_simulated_preflight(
@@ -209,6 +317,7 @@ async def exercise_joined_publication(
     assert result.executed and not result.replayed
     async with session_factory() as read:
         saved = await read.get_one(t.Job, job_id)
+        joined_jobs = await read_joined_jobs(read, delivery, saved)
         current = await read.get_one(t.ListingVersion, version)
         assert current.listing_id == delivery.identity.listing_id
         assert current.package_sha256 == delivery.package_sha256
@@ -267,3 +376,4 @@ async def exercise_joined_publication(
         provider_listing_id=provider_listing_id,
         created=created,
     )
+    return joined_jobs
