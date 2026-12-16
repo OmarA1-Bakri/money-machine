@@ -10,21 +10,18 @@ from dataclasses import asdict, replace
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid5
 
-from playwright.sync_api import sync_playwright
 from pydantic import TypeAdapter
 
 from money_machine.agents.contracts.merchandising import IMAGE_ROLES
 from money_machine.agents.implementations.merchandising import require_one_https_link
-from money_machine.assets.asset_lineage import BoundAsset, bind_asset
-from money_machine.assets.delivery_pdfs import render_gift_pdf, render_readme_pdf
 from money_machine.assets.design_tokens import listing_token_payload, load_tokens
-from money_machine.assets.listing_images import render_listing_images
 from money_machine.assets.pdf_objects import delivery_link_uris
-from money_machine.assets.screenshots import LAUNCH_ARGS
-from money_machine.assets.video import render_walkthrough
+
+if TYPE_CHECKING:
+    from money_machine.assets.asset_lineage import BoundAsset
 
 
 def sha(value: bytes) -> str:
@@ -124,6 +121,8 @@ def validate_delivery_pdfs(directory: Path, readme_links: tuple[str, ...]) -> No
 
 
 def load_verified_assets(directory: Path, rows) -> tuple[BoundAsset, ...]:
+    from money_machine.assets.asset_lineage import BoundAsset
+
     saved_assets = TypeAdapter(tuple[BoundAsset, ...]).validate_json(
         (directory / "bound-assets.json").read_bytes()
     )
@@ -136,6 +135,13 @@ def load_verified_assets(directory: Path, rows) -> tuple[BoundAsset, ...]:
     return saved_assets
 
 
+def render_readme_pdf(*args: Any, **kwargs: Any) -> Any:
+    """Keep the README renderer replaceable without loading browser tooling at startup."""
+    from money_machine.assets.delivery_pdfs import render_readme_pdf as render
+
+    return render(*args, **kwargs)
+
+
 def render_bundle(spec, probe, built, request, copy, directory: Path):
     """Paint actual fixture structure; existing claim-gated renderers derive buyer files."""
     manifest = directory / "lineage.jsonl"
@@ -144,6 +150,15 @@ def render_bundle(spec, probe, built, request, copy, directory: Path):
         validate_delivery_pdfs(directory, expected_readme_links(request))
         saved_assets = load_verified_assets(directory, rows)
         return rows, saved_assets
+
+    from playwright.sync_api import sync_playwright
+
+    from money_machine.assets.asset_lineage import BoundAsset, bind_asset
+    from money_machine.assets.delivery_pdfs import render_gift_pdf
+    from money_machine.assets.listing_images import render_listing_images
+    from money_machine.assets.screenshots import LAUNCH_ARGS
+    from money_machine.assets.video import render_walkthrough
+
     rows: list[dict[str, Any]] = []
     assets: list[BoundAsset] = []
 

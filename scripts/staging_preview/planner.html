@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Home Dashboard Planner · Staging</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;padding:0 4% 40px;max-width:1250px;background:#f7f6f1;color:#233647;font:16px/1.5 "Segoe UI",sans-serif;--ink:#2c3e50}
+header,nav,section,.line,form,label{display:flex;align-items:center;gap:12px}
+header,.line{flex-wrap:wrap;justify-content:space-between}
+header{padding:24px 0;flex-wrap:wrap}
+strong{font: bold 21px Georgia}
+button,input,select{font:inherit;color:inherit;border:1px solid #cad0d0;background:white;border-radius:10px;padding:9px 13px;min-width:0}
+button,select,label,input[type=checkbox]{cursor:pointer}
+button:hover,select:hover{border-color:#233647}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #3474bc;outline-offset:2px}
+svg{vertical-align:middle;width:21px;height:21px}
+#chip{display:inline-block;width:18px;height:18px;border-radius:50%;background:var(--ink)}
+section{position:relative;isolation:isolate;overflow:hidden;background:color-mix(in srgb,var(--ink) 11%,white);padding:34px 4%;border-radius:21px}
+#scene{position:absolute;right:0;bottom:0;height:100%;width:55%;z-index:-1;color:var(--ink)}
+h1,h2,p{margin:0}
+h1,h2{font:normal clamp(36px,4vw,58px)/1.15 Georgia,serif;letter-spacing:-.03em}
+h1{margin:10px 0}
+h2{font-size:29px}
+small,time{font-size:13px;font-weight:600;color:#506171}
+time{letter-spacing:.12em;text-transform:uppercase}
+nav{flex-wrap:wrap;margin:22px 0;gap:5px}
+nav button{background:transparent;border-color:transparent;flex:auto}
+nav svg,strong svg{margin-right:7px}
+[aria-pressed=true],form button{background:#243749;color:white}
+main{display:grid;grid-template-columns:1.45fr 1fr;gap:22px;align-items:start}
+article{background:white;border:1px solid #e1e2dd;border-radius:18px;padding:26px;min-width:0}
+aside{display:grid;gap:18px;min-width:0}
+article p{overflow-wrap:anywhere}
+progress{width:100%;height:9px;accent-color:var(--ink);margin:18px 0}
+label,.entry{padding:14px 0;border-bottom:1px solid #ecebe7;overflow-wrap:anywhere}
+input[type=checkbox]{width:21px;height:21px;flex:none;accent-color:#304962;margin:0}
+:checked+span{text-decoration:line-through;color:#65717c}
+form{margin-top:22px}
+input[type=text]{flex:1}
+#reset{font-size:14px;padding:7px 11px}
+[role=alert]{color:#a1261b;margin-top:8px}
+.entry small{display:block;color:#4c6073}
+aside article:last-child{background:#faf0db}
+footer{margin:26px 0;overflow-wrap:anywhere}
+details{margin-top:12px;font-size:14px}
+summary{cursor:pointer}
+@media(max-width:800px){
+main{grid-template-columns:1fr}
+section{padding:23px 20px 118px}
+#scene{height:125px;width:100%}
+nav{display:grid;grid-template-columns:repeat(4,1fr);gap:2px;margin:14px 0}
+nav button{font-size:14px;padding:7px 1px}
+nav svg{display:block;margin:auto}
+article{padding:18px}
+#panel .line h2{width:100%}
+#panel .line{justify-content:flex-start}
+header{padding:16px 0;gap:9px}
+h2{font-size:25px}
+strong{font-size:19px}
+form{gap:6px}
+}
+</style></head>
+<body>
+<header><strong id="brand"></strong><small>Staging · Illustrative samples</small><div class="line"><span id="chip"></span>
+<select id="palette" aria-label="Source palette"></select></div></header>
+<section><div><time id="date"></time><h1 id="greeting"></h1><p id="status" aria-live="polite"></p></div>
+<svg id="scene" viewBox="0 0 600 220" preserveAspectRatio="xMaxYMax slice" aria-hidden="true">
+<circle cx="375" cy="88" r="58" fill="#ffce85"/>
+<path fill="currentColor" opacity=".22" d="M0 220Q180 40 353 118T600 28V220"/>
+<path fill="currentColor" opacity=".48" d="M50 220Q145 118 303 151T600 78V220"/>
+<path fill="#fff6de" d="M327 175v-48l42-38 42 38v48"/>
+<path fill="currentColor" d="M369 89h57l43 38h-58zm42 38h58v48h-58zm-51 48v-32h18v32"/>
+<path fill="none" stroke="currentColor" stroke-width="5" d="M316 135l53-46 49 46"/>
+<path fill="#ffce85" d="M423 138h12v14h-12zm20 0h12v14h-12z"/>
+<path fill="currentColor" d="M95 220Q280 140 435 171T600 137v83M212 190l31-94 31 94m-8-7 19-64 19 64m181 6 33-125 33 125m-10-16 23-87 23 87"/>
+<path stroke="#fff6de" fill="none" opacity=".7" d="M370 172Q434 189 306 220m68-48q88 21-14 48"/>
+<path stroke="currentColor" stroke-width="2" fill="none" d="M204 55q10 0 15 8 5-8 15-8m8-18q8 0 11 6 4-6 11-6"/>
+</svg></section>
+<nav aria-label="Planner views"></nav>
+<main><article id="panel"></article><aside></aside></main>
+<footer><small>Staging preview · All entries are illustrative samples. Changes last until reload.</small>
+<details><summary>Workflow &amp; hub views</summary><div id="source"></div></details></footer>
+<script>
+const data=__DATA__;
+const $=s=>document.querySelector(s);
+function element(tag,text,parent,cls=''){
+ const node=document.createElement(tag);
+ node.textContent=text;node.className=cls;parent.append(node);return node
+}
+const icons=['M3 10L12 3 21 10V21H15V14H9V21H3Z','M4 12L10 18 21 5','M3 6H21V21H3ZM3 10H21M7 3V7M17 3V7','M12 21Q2 15 5 5Q11 5 13 10Q16 5 21 4Q22 16 12 21Z','M3 5H20V20H3ZM20 10H14V15H20','M4 3V10H10V3M7 3V21M19 21V3Q13 8 15 13H19','M4 3H20V15L14 21H4ZM14 21V15H20M8 8H15M8 12H12'];
+function icon(i){return '<svg aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" fill="none"><path d="'+icons[i]+'"/></svg>'}
+$('#brand').innerHTML=icon(0);$('#brand').append(data.title);
+const now=new Date();
+$('#date').textContent=now.toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'});
+$('#greeting').textContent='Good '+(now.getHours()<12?'morning':now.getHours()<18?'afternoon':'evening')+'.';
+const palette=$('#palette');
+data.variants.forEach(v=>palette.add(new Option(v.name+' · '+v.colour,v.colour)));
+palette.onchange=()=>document.body.style.setProperty('--ink',palette.value);
+palette.onchange();
+element('p','Workflow '+data.workflow,$('#source'));
+data.hubs.forEach(h=>element('p',h.name+' · '+h.views.join(' / '),$('#source')));
+const samples={
+ Events:[['09:30 AM','Walk through the park'],['12:30 PM','Lunch with Maya'],['06:00 PM','Community garden']],
+ Habits:[['Water','5 of 8 glasses'],['Reading','15 of 20 minutes']],
+ Finance:[['Farmers market','$24.00'],['Coffee','$4.50']],
+ Meals:[['Breakfast','Oats with berries'],['Lunch','Tomato tart'],['Dinner','Ginger rice bowl']],
+ Notes:[['Weekend idea','Pick up basil and mint for the kitchen window.'],['Library','Bring the tote bag for returns.']]
+};
+const initial=()=>['Water the herbs','Return library books','Plan the weekly shop'].map((title,i)=>({title,done:i===0}));
+let tasks=initial();
+function update(){
+ const count=tasks.filter(t=>t.done).length;
+ $('#status').textContent=tasks.length?count+' of '+tasks.length+' tasks complete · 3 events':'No tasks yet · 3 events';
+ const bar=$('progress');
+ if(bar){bar.max=tasks.length||1;bar.value=count}
+}
+function checklist(parent){
+ parent.innerHTML='<div class="line"><h2>Today’s tasks</h2><button id="clear">Clear list</button><button id="reset">Reset samples</button></div><progress aria-label="Tasks complete"></progress><div id="list"></div><form><input type="text" aria-label="New sample task" maxlength="100" placeholder="Add a sample task"><button>+ Add</button></form><p role="alert"></p>';
+ const input=$('form input');
+ function refresh(){
+  const list=$('#list');list.replaceChildren();
+  tasks.forEach(task=>{
+   const label=element('label','',list);
+   const box=element('input','',label);box.type='checkbox';box.checked=task.done;
+   box.onchange=()=>{task.done=box.checked;update();$('#caught').hidden=!tasks.every(t=>t.done)};
+   element('span',task.title,label)
+  });
+  if(!tasks.length)element('p','Your list is empty. Add a task below.',list);
+  else {const caught=element('p','All caught up for today.',list);caught.id='caught';caught.hidden=!tasks.every(t=>t.done)}
+  update()
+ }
+ $('#clear').onclick=()=>{tasks=[];refresh()};
+ $('#reset').onclick=()=>{tasks=initial();input.value='';$('[role=alert]').textContent='';refresh()};
+ $('form').onsubmit=e=>{
+  e.preventDefault();
+  const title=input.value.trim();
+  $('[role=alert]').textContent=title?'':'Enter a task name first.';
+  if(title){tasks.push({title,done:false});input.value='';refresh()}
+  input.focus()
+ };
+ refresh()
+}
+function entries(parent,key){
+ element('h2',key==='Events'?'Today’s events':key,parent);
+ samples[key].forEach(([caption,title])=>{
+  const row=element('div','',parent,'entry');element('small',caption,row);element('p',title,row)
+ })
+}
+function show(key){
+ const panel=$('#panel'),side=$('aside');panel.replaceChildren();side.replaceChildren();
+ for(const button of document.querySelectorAll('nav button'))button.setAttribute('aria-pressed',button.textContent===key);
+ if(key==='Today'||key==='Tasks')checklist(panel);else entries(panel,key);
+ for(const name of [key==='Events'?'Habits':'Events',key==='Notes'?'Meals':'Notes'])entries(element('article','',side),name)
+}
+['Today',...data.tabs].forEach((key,i)=>{
+ const button=element('button','',$('nav'));button.innerHTML=icon(i);button.append(key);button.onclick=()=>show(key)
+});
+show('Today');
+</script></body></html>
