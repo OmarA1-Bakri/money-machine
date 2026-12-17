@@ -25,7 +25,7 @@ from money_machine.assets.link_validation import (
 )
 from money_machine.assets.pdf_objects import link_annotations
 from money_machine.assets.pdf_reader import PdfDocument, PdfName, PdfObject
-from tests.fixtures.merchandising import SECRET_LINK, consistent_request
+from tests.fixtures.merchandising import consistent_request, distinct_variant_links
 from tests.unit.assets.gift_pdf_craft import (
     classic_pdf,
     deep_info_chain,
@@ -1404,42 +1404,36 @@ def _assert_measured_resources(pdf: bytes) -> None:
 
 
 def test_the_readme_uris_round_trip_exactly(chromium_installed: None) -> None:
-    """Chromium stores an origin href with a trailing slash.
-
-    The painted string is ``SECRET_LINK``. The annotation is that string plus
-    ``/``. Validation against the painted string fails. Validation against the
-    annotation string passes. Replacing one annotation, same length, fails.
-    """
+    """Each README variant has its own verified target; the last link duplicates."""
     del chromium_installed
-    request = consistent_request()
+    variants = distinct_variant_links()
+    request = consistent_request(variant_links=variants)
     copy = merchandise(request)
     tokens = load_tokens(listing_token_payload())
     rendered = render_readme_pdf(copy, request, tokens, build_version=4)
     count, uris = link_annotations(rendered.pdf)
-    names = tuple(variant.name for variant in request.variants)
-    exported = f"{SECRET_LINK}/"
-    assert count == len(names) + 1
-    assert uris == (exported,) * count
+    links = tuple(link for _name, link in variants)
+    assert len(set(links)) == len(links)
+    assert count == len(links) + 1
+    assert uris == (*links, links[0])
     _assert_readme_link_shape(rendered.pdf, count)
-    painted = (*((name, SECRET_LINK) for name in names), ("", SECRET_LINK))
-    mismatch = _raise(rendered.pdf, accepted=painted, asset="readme")
-    assert mismatch.code == "link_mismatch"
-    assert [job.link for job in mismatch.repairs] == [exported] * count
-    accepted = (*((name, exported) for name in names), ("", exported))
+    accepted = (*variants, ("", links[0]))
     report = _validate(rendered.pdf, accepted=accepted, asset="readme")
     records = report.records
     assert tuple(record.link for record in records) == uris
-    assert all(record.link == exported for record in records)
-    assert records[-1].variant == ""
+    assert tuple(record.variant for record in records) == (
+        *(name for name, _link in variants),
+        "",
+    )
     assert records[-1].duplicate_button is True
-    swapped_uri = exported.replace("fixture", "fixturX", 1)
-    needle = f"({exported})".encode()
-    assert rendered.pdf.count(needle) == count
-    swapped = rendered.pdf.replace(needle, f"({swapped_uri})".encode(), 1)
+    swapped_uri = links[1].replace("fixture", "fixturX", 1)
+    needle = f"({links[1]})".encode()
+    assert rendered.pdf.count(needle) >= 1
+    swapped = rendered.pdf.replace(needle, f"({swapped_uri})".encode())
     refusal = _raise(swapped, accepted=accepted, asset="readme")
     assert refusal.code == "link_mismatch"
     assert [job.link for job in refusal.repairs] == [swapped_uri]
-    assert [job.index for job in refusal.repairs] == [0]
+    assert [job.index for job in refusal.repairs] == [1]
 
 
 def test_the_gift_pdf_has_no_links(chromium_installed: None) -> None:

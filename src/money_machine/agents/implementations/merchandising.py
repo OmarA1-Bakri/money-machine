@@ -163,7 +163,9 @@ def require_consistent(request: MerchandisingInput) -> None:
     if features != request.spec.features:
         raise MerchandisingInputError("features fact does not match the product spec")
     _require_clean_list(facts["supported_devices"].fact_value, "supported_devices")
-    _require_one_https_link(facts["secret_links"].fact_value)
+    primary = facts["secret_links"].fact_value
+    require_one_https_link(primary, label="secret_links fact")
+    _require_variant_links(request, primary)
     for fact in request.facts:
         if (
             fact_text_problem(fact.fact_key, fact.fact_value, page_count=request.page_count)
@@ -433,7 +435,22 @@ def _require_clean_list(value: str, label: str) -> None:
         raise MerchandisingInputError(f"{label} fact is not a clean list")
 
 
-def _require_one_https_link(value: str) -> None:
+def _require_variant_links(request: MerchandisingInput, primary: str) -> None:
+    """Each built variant has its own strict link, and the primary link is the first."""
+    links: list[str] = []
+    for variant in request.variants:
+        if variant.secret_link is None:
+            raise MerchandisingInputError("variant secret link is missing")
+        require_one_https_link(variant.secret_link, label="variant secret link")
+        links.append(variant.secret_link)
+    if len(set(links)) != len(links):
+        raise MerchandisingInputError("variant secret links are not distinct")
+    if links[0] != primary:
+        raise MerchandisingInputError("primary secret link does not match the first variant")
+
+
+def require_one_https_link(value: str, *, label: str) -> None:
+    """Refuse anything but one bare https link on the fixture Notion host."""
     items = fact_items(value)
     parsed = urlparse(value)
     host = (parsed.hostname or "").casefold().rstrip(".")
@@ -448,7 +465,7 @@ def _require_one_https_link(value: str) -> None:
         or parsed.password is not None
         or not _notion_host(host)
     ):
-        raise MerchandisingInputError("secret_links fact is not one https link")
+        raise MerchandisingInputError(f"{label} is not one https link")
 
 
 def _notion_host(host: str) -> bool:

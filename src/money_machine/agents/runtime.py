@@ -8,6 +8,7 @@ this module executes agents only when invoked directly.
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -27,16 +28,18 @@ from money_machine.agents.base import (
     assert_production_executable,
     parse_system_prompt_reference,
 )
+from money_machine.agents.implementations.product_strategy import A05ProductStrategy
 from money_machine.agents.prompt_store import PromptStore
 from money_machine.agents.registry import AgentRegistry
 from money_machine.agents.review_subagent import ReviewSubagentBounds, ReviewSubagentCoordinator
 from money_machine.agents.tool_registry import ToolRegistry
 from money_machine.config.settings import TelemetryConfig
-from money_machine.domain.enums import AgentRunStatus
+from money_machine.domain.enums import AgentRunStatus, AutonomyMode
 from money_machine.domain.events import TelemetryEventName
 from money_machine.domain.models.common import ContractError
 from money_machine.domain.models.jobs import AgentResult, JobEnvelope
 from money_machine.integrations.llm.interface import LLMCallMetadata, LLMProvider
+from money_machine.integrations.llm.openai_provider import OpenAIProvider
 from money_machine.integrations.posthog.client import PostHogClient
 from money_machine.observability.agent_runs import AgentRunObserver
 from money_machine.observability.correlation import CorrelationContext
@@ -121,17 +124,59 @@ class AgentRunner:
         production: bool = True,
         run_at: datetime | None = None,
         lease_owner: str | None = None,
+        inference_provider: OpenAIProvider | None = None,
+        inference_checkpoint: Callable[[AgentResult], Awaitable[None]] | None = None,
+        simulation_terminal_fence: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[AgentResult, AgentRunReceipt]:
         """Execute one agent for a job and return its durable receipt.
 
         A07 requires a dedicated owning session/UoW and its actual lease owner.
-        Its start and terminal checkpoints commit that UoW. Caller-managed
+        Its start checkpoint commits that UoW. The canonical simulation worker
+        supplies a lease fence and owns the terminal transaction. Other A07
+        callers retain the runner's terminal commit. Caller-managed
         explicit/nested transactions are refused before executing or committing.
-        Other agents retain the existing caller-controlled transaction behavior.
+        Leased simulation A09 and A08 stage their observed start and terminal run
+        in the same caller-owned transaction behind a required terminal fence;
+        their run rows record no model. Other agents retain their transaction
+        behavior.
         """
-        started_at = run_at or datetime.now(tz=UTC)
+        logical_run_at = run_at or datetime.now(tz=UTC)
         definition = self.definition_for_job(job)
         durable_start = definition.agent_id == "A07"
+        inference = agent.inference if isinstance(agent, A05ProductStrategy) else None
+        if (inference is not None or inference_provider is not None) and (
+            definition.agent_id != "A05"
+            or job.job_type != "ProductStrategyJob"
+            or not production
+            or not lease_owner
+            or inference is None
+            or inference_provider is None
+            or session.in_nested_transaction()
+        ):
+            raise AgentRegistryError("inference requires a dedicated authorized A05 lease")
+        provider = inference_provider if inference_provider is not None else self._provider
+        leased_qa = (
+            not production
+            and definition.agent_id == "A09"
+            and job.job_type == "ProductQAJob"
+            and job.input.get("mode") == AutonomyMode.SIMULATION
+            and simulation_terminal_fence is not None
+        )
+        leased_variant = (
+            not production
+            and definition.agent_id == "A08"
+            and job.job_type == "VariantBuildJob"
+            and job.input.get("mode") == AutonomyMode.SIMULATION
+            and simulation_terminal_fence is not None
+        )
+        leased = leased_qa or leased_variant
+        if simulation_terminal_fence is not None and (
+            not leased and (not durable_start or production or job.job_type != "ProductBuildJob")
+        ):
+            raise AgentRegistryError(
+                "terminal settlement fence requires a simulation build, QA or variant build"
+            )
+        commit_terminal_run = durable_start and simulation_terminal_fence is None
         transaction = session.sync_session.get_transaction()
         if durable_start and (
             not lease_owner
@@ -179,25 +224,33 @@ class AgentRunner:
             prompt_reference=prompt_version.prompt_reference,
             prompt_sha256=prompt_version.sha256,
             run_number=await observer.next_run_number(job.job_id),
-            model=_provider_model_name(self._provider),
+            model=None if leased else _provider_model_name(provider),
             input_payload=dict(job.input),
         )
-        observation_context.started_at = started_at
-        if durable_start:
-            # A07 effects use separate ledger sessions. Their real run must be
-            # durable before execution, not inserted with a fictitious outcome.
-            if observer.uow.session is not session:
-                raise AgentRegistryError("A07 observer must use the owning job session")
-            assert lease_owner is not None
-            await observer.persist_started_run(observation_context, lease_owner=lease_owner)
-            await observer.uow.commit()
+        observation_context.started_at = logical_run_at
+        if durable_start or leased or inference is not None:
+            if observer.uow.session is not session or not lease_owner:
+                raise AgentRegistryError(
+                    "leased execution requires the owning job session and lease"
+                )
+            await observer.persist_started_run(
+                observation_context,
+                lease_owner=lease_owner,
+                registry_definition=definition,
+                production=production,
+            )
+            if durable_start:
+                # A07's separate ledger sessions must see the actual start.
+                await observer.uow.commit()
+            else:
+                logical_run_at = observation_context.started_at
         run_id = observation_context.run_id
         review_coordinator = ReviewSubagentCoordinator(
             job_id=job.job_id,
             owning_run_id=run_id,
             agent_id=definition.agent_id,
             allowed_tools=frozenset(definition.allowed_tools),
-            provider=self._provider,
+            provider=provider,
             tool_registry=self._tool_registry,
             bounds=ReviewSubagentBounds.from_definition(definition),
         )
@@ -209,8 +262,8 @@ class AgentRunner:
             prompt_reference=prompt_version.prompt_reference,
             prompt_sha256=prompt_version.sha256,
             prompt_version=prompt_version.version,
-            provider=self._provider,
-            run_at=started_at,
+            provider=provider,
+            run_at=logical_run_at,
             lease_owner=lease_owner,
             tool_registry=self._tool_registry,
             review_coordinator=review_coordinator,
@@ -218,7 +271,7 @@ class AgentRunner:
         try:
             result = await agent.execute(context)
         except AgentNotCommissionedError as error:
-            if durable_start:
+            if commit_terminal_run:
                 await observer.finalize_run(
                     observation_context,
                     status=AgentRunStatus.BLOCKED,
@@ -228,9 +281,11 @@ class AgentRunner:
                 await observer.uow.commit()
             raise
         except Exception as error:
+            if simulation_terminal_fence is not None:
+                await simulation_terminal_fence()
             completed_at = datetime.now(tz=UTC)
-            if completed_at < started_at:
-                completed_at = started_at
+            if completed_at < observation_context.started_at:
+                completed_at = observation_context.started_at
             contract_error = ContractError(
                 code="AGENT_EXECUTION_FAILED",
                 message=str(error),
@@ -243,7 +298,7 @@ class AgentRunner:
                 error=contract_error,
                 completed_at=completed_at,
             )
-            if durable_start:
+            if commit_terminal_run:
                 await observer.uow.commit()
             receipt = _receipt_from_run(run, error=contract_error)
             failure = AgentResult(
@@ -272,7 +327,7 @@ class AgentRunner:
             identity_error = "agent result must cite the run id assigned by AgentRunner"
         elif result.job_id != job.job_id:
             identity_error = "agent result job_id must match the job envelope"
-        elif durable_start and (
+        elif (durable_start or leased or inference is not None) and (
             result.agent_id != definition.agent_id
             or result.agent_definition_version != definition.contract_version
             or result.prompt_reference != prompt_version.prompt_reference
@@ -280,7 +335,7 @@ class AgentRunner:
         ):
             identity_error = "agent result must cite its actual agent and prompt identity"
         if identity_error is not None:
-            if durable_start:
+            if commit_terminal_run:
                 await observer.finalize_run(
                     observation_context,
                     status=AgentRunStatus.FAILURE,
@@ -290,19 +345,26 @@ class AgentRunner:
                 await observer.uow.commit()
             raise AgentRegistryError(identity_error)
 
+        if simulation_terminal_fence is not None:
+            await simulation_terminal_fence()
+        if inference is not None and inference_checkpoint is not None:
+            await inference_checkpoint(result)
         completed_at = datetime.now(tz=UTC)
-        if completed_at < started_at:
-            completed_at = started_at
+        if completed_at < observation_context.started_at:
+            completed_at = observation_context.started_at
+        metadata = inference.metadata if inference is not None else None
         run = await observer.finalize_run(
             observation_context,
             status=result.status,
+            token_count=metadata.total_tokens if metadata else None,
+            cost_usd=metadata.cost_usd if metadata else None,
             output=dict(result.output),
             error=result.error,
             completed_at=completed_at,
         )
-        if durable_start:
+        if commit_terminal_run:
             await observer.uow.commit()
-        receipt = _receipt_from_run(run, error=result.error)
+        receipt = _receipt_from_run(run, error=result.error, metadata=metadata)
         return result, receipt
 
     async def _load_database_definition(

@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import CheckConstraint, ForeignKeyConstraint, Integer, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 
@@ -16,6 +17,7 @@ from money_machine.persistence.tables import (
     ADDENDUM_ENTITIES,
     EXPECTED_TABLES,
     WORKBOOK_ENTITIES,
+    A07RunExecutionContext,
     Base,
 )
 
@@ -149,6 +151,20 @@ def test_lineage_edges_are_foreign_keys_not_loose_identifiers() -> None:
     )
 
 
+def test_notion_build_run_link_is_nullable_and_matches_the_build_job() -> None:
+    table = Base.metadata.tables["notion_builds"]
+    column = table.c.agent_run_id
+    assert column.nullable and column.default is None and column.server_default is None
+    constraint = next(
+        key for key in table.foreign_key_constraints if key.referred_table.name == "agent_runs"
+    )
+    assert tuple(constraint.column_keys) == ("agent_run_id", "job_id")
+    assert tuple(edge.target_fullname for edge in constraint.elements) == (
+        "agent_runs.id",
+        "agent_runs.job_id",
+    )
+
+
 def test_idempotency_and_hash_uniqueness_are_declared() -> None:
     """Each at-most-once claim has a uniqueness constraint behind it."""
     expected = {
@@ -190,10 +206,10 @@ def test_taxonomy_constraints_are_table_level_so_migrations_carry_them() -> None
 
 
 def test_migrations_follow_the_reviewed_single_root_chain() -> None:
-    """The three addenda extend the canonical root without a second schema."""
+    """The addenda extend the canonical root without a second schema."""
     revisions = sorted(path for path in MIGRATIONS.glob("*.py"))
 
-    assert len(revisions) == 4
+    assert len(revisions) == 7
 
     # Canonical (root) migration
     canonical = next(r for r in revisions if "9f46f3152a68" in r.name)
@@ -224,6 +240,68 @@ def test_migrations_follow_the_reviewed_single_root_chain() -> None:
     assert 'down_revision = "b2c3d4e5f6a7"' in lifecycle_body
     assert "op.create_table" not in lifecycle_body
     assert "op.drop_table" not in lifecycle_body
+
+    execution = next(r for r in revisions if "d4e5f6a7b8c9" in r.name)
+    execution_body = execution.read_text(encoding="utf-8")
+    assert 'down_revision = "c3d4e5f6a7b8"' in execution_body
+    assert 'op.drop_column("agent_runs", "execution_context")' in execution_body
+    column = Base.metadata.tables["agent_runs"].c.execution_context
+    assert column.nullable and column.default is None and column.server_default is None
+    # Start evidence, start time and identity are write-once; terminal fields stay mutable.
+    assert "CREATE OR REPLACE FUNCTION money_machine_protect_agent_run_start" in execution_body
+    assert 'START_WRITE_ONCE_TRIGGER = "agent_runs_start_is_write_once"' in execution_body
+    assert "CREATE TRIGGER {START_WRITE_ONCE_TRIGGER}" in execution_body
+    assert "BEFORE UPDATE ON agent_runs" in execution_body
+    assert "IS DISTINCT FROM" in execution_body
+    for protected in (
+        "NEW.execution_context",
+        "NEW.started_at",
+        "NEW.job_id",
+        "NEW.agent_definition_id",
+        "NEW.prompt_sha256",
+        "NEW.lease_owner",
+    ):
+        assert protected in execution_body
+    for terminal in ("NEW.status", "NEW.output", "NEW.error", "NEW.completed_at"):
+        assert terminal not in execution_body
+    assert "execution_context IS NOT NULL" in execution_body
+    assert "cannot downgrade while agent runs retain start evidence" in execution_body
+
+    build_spec = next(r for r in revisions if "e5f6a7b8c9d0" in r.name)
+    build_spec_body = build_spec.read_text(encoding="utf-8")
+    assert 'down_revision = "d4e5f6a7b8c9"' in build_spec_body
+    assert "op.create_table" not in build_spec_body
+    assert "op.drop_table" not in build_spec_body
+    payload = Base.metadata.tables["product_specs"].c.build_spec
+    assert payload.nullable and payload.default is None and payload.server_default is None
+
+    build_run = next(r for r in revisions if "f6a7b8c9d0e1" in r.name)
+    build_run_body = build_run.read_text(encoding="utf-8")
+    assert 'down_revision = "e5f6a7b8c9d0"' in build_run_body
+    assert "op.create_table" not in build_run_body
+    assert "op.drop_table" not in build_run_body
+
+
+@pytest.mark.parametrize(
+    ("database_state", "database_digest", "agreement"),
+    [("DESIGNED", None, False), ("SUSPENDED", None, True), ("DESIGNED", "a" * 64, True)],
+)
+def test_execution_context_rejects_inconsistent_agreement(
+    database_state, database_digest, agreement
+):
+    with pytest.raises(ValidationError, match="commissioning agreement must match"):
+        A07RunExecutionContext.model_validate(
+            {
+                "version": 1,
+                "registry_commissioning_state": "DESIGNED",
+                "database_commissioning_state": database_state,
+                "registry_commissioning_evidence_sha256": None,
+                "database_commissioning_evidence_sha256": database_digest,
+                "commissioning_agrees": agreement,
+                "commissioning_checks_applied": False,
+                "allowed_mode_ceiling": "simulation",
+            }
+        )
 
 
 def test_contract_taxonomies_are_subsets_of_their_table_taxonomies() -> None:

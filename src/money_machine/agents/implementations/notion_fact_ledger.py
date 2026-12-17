@@ -167,6 +167,46 @@ class LedgerRead:
     repair_required: str
 
 
+@dataclass(frozen=True, slots=True)
+class ObservedFixtureProduct:
+    page_count: int
+    hubs: tuple[str, ...]
+    databases: tuple[str, ...]
+    dashboard_outputs: str
+    colours: tuple[tuple[str, str], ...]
+
+
+def read_observed_fixture_product(
+    probe: FixtureNotionAdapter,
+    stored: ProductBuildCheckpoint,
+    spec: ProductSpec,
+    variant_pages: tuple[str, ...],
+) -> ObservedFixtureProduct:
+    page_ids = (*_known_ids(stored), *variant_pages)
+    if len(set(page_ids)) != len(page_ids) or any(
+        type(probe.pages.get(page_id)) is not NotionPage for page_id in page_ids
+    ):
+        raise ProductBuildError("fact ledger pages do not match the fixture")
+    hubs, hubs_ok = _hub_names(probe, stored)
+    databases, databases_ok = _database_titles(probe, stored)
+    dashboard_ok, dashboard = _dashboard_outputs(probe, stored, spec)
+    if not (hubs_ok and databases_ok and dashboard_ok):
+        raise ProductBuildError("fact ledger contents do not match the fixture")
+    colours: list[tuple[str, str]] = []
+    home_title = _page_title(probe, stored.page_id)
+    for page_id, name, token in zip(
+        variant_pages, spec.colour_variants, spec.palette_tokens, strict=True
+    ):
+        page = probe.pages[page_id]
+        if (
+            page.title != f"{home_title} / {name}"
+            or page.icon != f"palette:{token.name}:{token.hex}"
+        ):
+            raise ProductBuildError("fact ledger colours do not match the fixture")
+        colours.append((name, token.hex))
+    return ObservedFixtureProduct(len(page_ids), hubs, databases, dashboard, tuple(colours))
+
+
 def workflow_steps() -> tuple[str, ...]:
     """The section 10 route. Reading it does not create a job."""
     return _walk_chain()

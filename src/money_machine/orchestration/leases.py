@@ -21,6 +21,7 @@ from money_machine.persistence.tables import Job
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.sql.elements import ColumnElement
 
 
 class LeaseAcquisitionError(Exception):
@@ -53,6 +54,7 @@ async def claim_ready_job(
     now: datetime,
     lease_duration: timedelta,
     limit: int = 1,
+    eligibility: ColumnElement[bool] | None = None,
 ) -> Job | None:
     """Claim exactly one ready job using FOR UPDATE SKIP LOCKED.
 
@@ -70,6 +72,7 @@ async def claim_ready_job(
         lease_duration: How long the lease is valid before expiry
         limit: Maximum jobs to consider (default 1, claims the oldest)
             Note: Currently always claims exactly one job. Multi-claim is deferred.
+        eligibility: Optional SQL predicate applied before choosing the oldest job.
 
     Returns:
         The claimed Job row with RUNNING status and lease fields set, or None
@@ -87,6 +90,8 @@ async def claim_ready_job(
         .limit(1)  # Always force 1 for now; multi-claim is future work
         .with_for_update(skip_locked=True)
     )
+    if eligibility is not None:
+        statement = statement.where(eligibility)
 
     result = await session.execute(statement)
     job = result.scalars().first()
@@ -104,6 +109,27 @@ async def claim_ready_job(
     job.updated_at = now
 
     await session.flush()
+    return job
+
+
+async def _lock_active_lease(
+    session: AsyncSession, *, job_id: UUID, worker_id: str, now: datetime
+) -> Job:
+    statement = (
+        select(Job)
+        .where(Job.id == job_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    job = (await session.scalars(statement)).one_or_none()
+    if job is None:
+        raise LeaseNotHeldError(f"Job {job_id} not found")
+    if job.lease_owner != worker_id:
+        raise LeaseNotHeldError(f"Job {job_id} is owned by {job.lease_owner}, not {worker_id}")
+    if job.status != JobStatus.RUNNING.value or job.lease_expires_at is None:
+        raise LeaseNotHeldError(f"Job {job_id} has no active lease")
+    if job.lease_expires_at <= now:
+        raise LeaseExpiredError(f"Lease for job {job_id} expired at {job.lease_expires_at}")
     return job
 
 
@@ -134,19 +160,7 @@ async def heartbeat(
         LeaseExpiredError: If the lease has expired
         LeaseNotHeldError: If the worker doesn't hold the lease
     """
-    statement = select(Job).where(Job.id == job_id).with_for_update()
-
-    result = await session.execute(statement)
-    job = result.scalars().one_or_none()
-
-    if job is None:
-        raise LeaseNotHeldError(f"Job {job_id} not found")
-
-    if job.lease_owner != worker_id:
-        raise LeaseNotHeldError(f"Job {job_id} is owned by {job.lease_owner}, not {worker_id}")
-
-    if job.lease_expires_at is not None and job.lease_expires_at < now:
-        raise LeaseExpiredError(f"Lease for job {job_id} expired at {job.lease_expires_at}")
+    job = await _lock_active_lease(session, job_id=job_id, worker_id=worker_id, now=now)
 
     job.heartbeat_at = now
     job.updated_at = now
@@ -186,7 +200,8 @@ async def release_lease(
 
     Raises:
         LeaseNotHeldError: If the worker doesn't hold the lease
-        InvalidTransitionError: If final_status is not legal from RUNNING
+        LeaseExpiredError: If the lease has expired
+        ValueError: If final_status is not legal from RUNNING
     """
     if final_status not in _LEGAL_RELEASE_STATUSES:
         raise ValueError(
@@ -194,16 +209,7 @@ async def release_lease(
             f"{', '.join(s.value for s in _LEGAL_RELEASE_STATUSES)}"
         )
 
-    statement = select(Job).where(Job.id == job_id).with_for_update()
-
-    result = await session.execute(statement)
-    job = result.scalars().one_or_none()
-
-    if job is None:
-        raise LeaseNotHeldError(f"Job {job_id} not found")
-
-    if job.lease_owner != worker_id:
-        raise LeaseNotHeldError(f"Job {job_id} is owned by {job.lease_owner}, not {worker_id}")
+    job = await _lock_active_lease(session, job_id=job_id, worker_id=worker_id, now=now)
 
     # Validate the RUNNING → final_status transition
     require_job_transition(JobStatus.RUNNING, final_status)
@@ -226,9 +232,12 @@ async def reclaim_expired_leases(
 ) -> tuple[Job, ...]:
     """Find and reset jobs with expired leases.
 
-    Jobs are transitioned from RUNNING → FAILED → READY (or TERMINAL_FAILURE if budget
-    exhausted) using the legal path from JOB_TRANSITIONS. Lease fields are cleared.
-    This allows another worker to claim the job if retry budget remains.
+    A RECONCILE_FIRST lease expiring means the external effect may already have happened.
+    Those jobs transition RUNNING → UNCERTAIN_EXTERNAL_EFFECT, so they can be neither
+    claimed nor retried until reconciliation resolves the effect. Other classes use the
+    legal RUNNING → FAILED → READY path (TERMINAL_FAILURE when budget is exhausted), so
+    another worker can claim them when retry budget remains. Lease fields are cleared for
+    every reclaimed job.
 
     Uses the partial index ix_jobs_lease_expiry for efficient queries.
 
@@ -250,31 +259,43 @@ async def reclaim_expired_leases(
         .order_by(Job.lease_expires_at)
         .limit(limit)
         .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
     )
 
     result = await session.execute(statement)
     expired_jobs = tuple(result.scalars().all())
 
-    # Reset each expired job via legal path: RUNNING → FAILED → READY (or TERMINAL_FAILURE)
-    # Bump attempt on the RUNNING → FAILED step (lease expiry is a failed attempt)
-    # Respect RetryClass: NEVER and MANUAL_RESUME must NOT transition to READY
+    # Reset each expired job via a legal path.
+    # Respect RetryClass: NEVER and MANUAL_RESUME must NOT transition to READY.
     for job in expired_jobs:
-        # First transition: RUNNING → FAILED (lease expired = transient failure)
-        require_job_transition(JobStatus.RUNNING, JobStatus.FAILED)
-        job.status = JobStatus.FAILED.value
-        job.attempt += 1  # Lease expiry counts as a failed attempt
+        retry_class = RetryClass(job.retry_class)
+        if job.attempt < job.max_attempts:
+            job.attempt += 1
         job.lease_owner = None
         job.lease_expires_at = None
         job.heartbeat_at = None
         job.updated_at = now
 
-        # Parse the retry_class from the job
-        retry_class = RetryClass(job.retry_class)
+        if retry_class == RetryClass.RECONCILE_FIRST:
+            # The worker may have reached the provider before it died, so an expired
+            # lease is ambiguity rather than a resolved failure. Enter the legal
+            # uncertainty state; ordinary retry stays prohibited until a fresh
+            # reconciliation read resolves the effect (never a repeat of the write).
+            # No stale ABSENT/CONFIRMED row from an earlier attempt may authorize a
+            # retry: only a reconciliation recorded after this expiry can.
+            require_job_transition(JobStatus.RUNNING, JobStatus.UNCERTAIN_EXTERNAL_EFFECT)
+            job.status = JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value
+            continue
+
+        # Other classes follow the existing failed attempt path:
+        # RUNNING → FAILED → READY (or TERMINAL_FAILURE) when budget remains.
+        require_job_transition(JobStatus.RUNNING, JobStatus.FAILED)
+        job.status = JobStatus.FAILED.value
 
         # Check RetryClass before allowing retry:
         # - NEVER: non-retryable failure → TERMINAL_FAILURE
         # - MANUAL_RESUME: requires operator intervention → BLOCKED (stays FAILED)
-        # - Others (SAFE, IDEMPOTENT, RECONCILE_FIRST): check budget, retry
+        # - Others (SAFE, IDEMPOTENT): check budget, retry
 
         if retry_class == RetryClass.NEVER:
             # Non-retryable failure: always move to TERMINAL_FAILURE
@@ -287,7 +308,7 @@ async def reclaim_expired_leases(
             pass  # Stay in FAILED
 
         else:
-            # SAFE, IDEMPOTENT, or RECONCILE_FIRST: check retry budget
+            # SAFE or IDEMPOTENT: check retry budget
             if job.attempt >= job.max_attempts:
                 # Retry budget exhausted; move to terminal failure
                 require_job_transition(JobStatus.FAILED, JobStatus.TERMINAL_FAILURE)

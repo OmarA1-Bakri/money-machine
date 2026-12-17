@@ -105,7 +105,7 @@ def render_readme_pdf(
     injected_text: str = "",
 ) -> RenderedDeliveryPdf:
     """Paint the two-page README. Page 1 is setup; page 2 is access and support."""
-    blocks = readme_blocks(copy.draft, request.rules.quantity)
+    blocks = readme_blocks(copy.draft, request)
     pages = (
         tuple(block.text for block in blocks[:4]),
         tuple(block.text for block in blocks[4:]),
@@ -152,11 +152,11 @@ def render_gift_pdf(
     )
 
 
-def readme_blocks(draft: ListingDraft, quantity: int) -> tuple[CitedText, ...]:
+def readme_blocks(draft: ListingDraft, request: MerchandisingInput) -> tuple[CitedText, ...]:
+    quantity = request.rules.quantity
     access = _only(draft, "access")
     features = _many(draft, "feature")
     dashboard = _only(draft, "dashboard")
-    variants = _many(draft, "variant")
     support = _only(draft, "support")
     shop = _only(draft, "shop")
     page_one = (
@@ -165,7 +165,7 @@ def readme_blocks(draft: ListingDraft, quantity: int) -> tuple[CitedText, ...]:
         _cite("pdf_setup_resources", features, quantity),
         _cite("pdf_widgets", (dashboard,), quantity),
     )
-    links = tuple(_cite("pdf_variant_link", (variant, access), quantity) for variant in variants)
+    links = _variant_link_blocks(draft, request, access)
     page_two = (
         *links,
         _cite("pdf_duplication", (access,), quantity),
@@ -173,6 +173,60 @@ def readme_blocks(draft: ListingDraft, quantity: int) -> tuple[CitedText, ...]:
         _cite("pdf_review_request", (shop,), quantity),
     )
     return page_one + page_two
+
+
+def _variant_link_blocks(
+    draft: ListingDraft,
+    request: MerchandisingInput,
+    access: ListingClaim,
+) -> tuple[CitedText, ...]:
+    """One delivery line per built variant, bound to that variant's own link."""
+    quantity = request.rules.quantity
+    names = tuple(variant.name for variant in request.variants)
+    claims = _many(draft, "variant")
+    if tuple(claim.stated_value for claim in claims) != names:
+        raise DeliveryPdfRefusal("unsupported_claim")
+    by_name = {claim.stated_value: claim for claim in claims}
+    blocks: list[CitedText] = []
+    for variant in request.variants:
+        link = variant.secret_link
+        if link is None:
+            raise DeliveryPdfRefusal("unsupported_claim")
+        text = render(
+            "pdf_variant_link",
+            (TextSlot("variant", variant.name), TextSlot("access", link)),
+            quantity=quantity,
+        )
+        blocks.append(
+            CitedText(
+                template_id="pdf_variant_link",
+                text=text,
+                claim_ids=(by_name[variant.name].claim_id, access.claim_id),
+            )
+        )
+    return tuple(blocks)
+
+
+def refuse_variant_link_blocks(
+    blocks: tuple[CitedText, ...],
+    request: MerchandisingInput,
+) -> str | None:
+    """Refuse a variant line whose painted target is not that variant's link."""
+    found = tuple(block for block in blocks if block.template_id == "pdf_variant_link")
+    if len(found) != len(request.variants):
+        return "unsupported_claim"
+    for block, variant in zip(found, request.variants, strict=True):
+        link = variant.secret_link
+        if link is None:
+            return "unsupported_claim"
+        expected = render(
+            "pdf_variant_link",
+            (TextSlot("variant", variant.name), TextSlot("access", link)),
+            quantity=request.rules.quantity,
+        )
+        if block.text != expected:
+            return "unsupported_claim"
+    return None
 
 
 def gift_blocks(draft: ListingDraft, quantity: int) -> tuple[CitedText, ...]:
@@ -265,6 +319,29 @@ def refuse_unclaimed_pdf_text(
     return "unsupported_claim"
 
 
+def _claimed_blocks(blocks: tuple[CitedText, ...]) -> tuple[CitedText, ...]:
+    """Variant delivery lines are bound to their own links, not to one shared claim."""
+    return tuple(block for block in blocks if block.template_id != "pdf_variant_link")
+
+
+def _blocks_for_visible(
+    blocks: tuple[CitedText, ...],
+    texts: tuple[str, ...],
+) -> tuple[CitedText, ...]:
+    if not blocks:
+        raise DeliveryPdfRefusal("unsupported_claim")
+    anchor = blocks[0]
+    updated: list[CitedText] = []
+    for index, text in enumerate(texts):
+        if index < len(blocks):
+            updated.append(blocks[index].model_copy(update={"text": text}))
+            continue
+        updated.append(
+            CitedText(template_id=anchor.template_id, text=text, claim_ids=anchor.claim_ids)
+        )
+    return tuple(updated)
+
+
 def _render(
     copy: ListingCopy,
     request: MerchandisingInput,
@@ -283,7 +360,9 @@ def _render(
         gift_text = _gift_copy(blocks, injected_text)
         _refuse_charset(gift_text)
         _refuse_paid(gift_text)
-    probed = copy.draft.model_copy(update={"pdf_blocks": blocks})
+    if role == "readme" and refuse_variant_link_blocks(blocks, request) is not None:
+        raise DeliveryPdfRefusal("unsupported_claim")
+    probed = copy.draft.model_copy(update={"pdf_blocks": _claimed_blocks(blocks)})
     if refuse_unvalidated_copy(probed, request) is not None:
         raise DeliveryPdfRefusal("unsupported_claim")
     html = _inject(compose_delivery_html(tokens, pages), injected_text)
@@ -331,24 +410,6 @@ def _many(draft: ListingDraft, kind: str) -> tuple[ListingClaim, ...]:
 
 def _community_offered(encoded: str) -> bool:
     return encoded.startswith("offered|") and encoded.count("|") == 2
-
-
-def _blocks_for_visible(
-    blocks: tuple[CitedText, ...],
-    texts: tuple[str, ...],
-) -> tuple[CitedText, ...]:
-    if not blocks:
-        raise DeliveryPdfRefusal("unsupported_claim")
-    anchor = blocks[0]
-    updated: list[CitedText] = []
-    for index, text in enumerate(texts):
-        if index < len(blocks):
-            updated.append(blocks[index].model_copy(update={"text": text}))
-            continue
-        updated.append(
-            CitedText(template_id=anchor.template_id, text=text, claim_ids=anchor.claim_ids)
-        )
-    return tuple(updated)
 
 
 def _gift_copy(blocks: tuple[CitedText, ...], injected_text: str) -> str:

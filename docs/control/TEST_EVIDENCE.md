@@ -1,5 +1,11 @@
 # Test Evidence
 
+## 2026-12-12 — Isolated Session 07 fixture acceptance
+
+On baseline `1ee9f1f` with diff SHA-256 `84d5db1e6752c2e2c585571dbae37e2a3d402e0e66610bc3b7e9aa3669fda1c6`, the Linux console suite passed all eight cases without skips. Chromium and the operator API showed the fresh fixture records. An independent PostgreSQL 16 read confirmed workflow `74500eb3-f343-5e0c-82bf-49abe98e87cc`, passing QA and 13 artifacts. The verified bundle replay test passed. Both PDFs contained three distinct variant targets followed by the primary target again.
+
+External MLflow harness trace `tr-39d593dc83b960cfb8f3ba7370dfe47f` matched all ten JUnit properties. Execution used deterministic fixture libraries without model inference. The first console attempt failed during async readback. Closing Playwright before the ORM read fixed it. The subsequent generator annotation passed project Pyright and Ruff. The delivery suite passed 22 cases, including rejection of shared targets on replay. This evidence covers synthetic execution only.
+
 ## 2026-10-21 — Recovery evidence boundary
 
 RUN_ID: `20261020T211445Z`. Prerequisite exact-head CI run `39601425077` passed for `292d9820f81e969b3453e2f10339fdd8f7a9d259` before PR #122 merged. The equivalent local production/test bytes passed 5,244 PostgreSQL-backed tests with zero skips; the only subsequent prerequisite change supplied full Git history to CI. BASE_SHA is `5b95386c5e42ec849d452691740b0179e5d9284d`.

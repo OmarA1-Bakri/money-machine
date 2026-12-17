@@ -18,6 +18,11 @@ from uuid import UUID
 from sqlalchemy import select
 
 from money_machine.domain.enums import JobStatus, RetryClass
+from money_machine.orchestration.reconciliation import (
+    lock_current_job,
+    requires_inference_recovery,
+    requires_publication_readback,
+)
 from money_machine.orchestration.retry import evaluate_retry
 from money_machine.orchestration.scheduler import run_scheduler_cycle
 from money_machine.orchestration.transition_guard import require_job_transition
@@ -252,7 +257,7 @@ async def retry_failed_job(
 
     from money_machine.persistence.tables import EffectAttempt
 
-    job = await session.get(Job, job_id, with_for_update=True)
+    job = await lock_current_job(session, job_id)
     if job is None:
         raise JobNotFoundError(f"Job {job_id} not found")
 
@@ -386,9 +391,15 @@ async def reconcile_uncertain_effect(
         raise EngineError(f"effect_state must be CONFIRMED or ABSENT, got {effect_state}")
 
     # Get the job
-    job = await session.get(Job, job_id, with_for_update=True)
+    job = await lock_current_job(session, job_id)
     if job is None:
         raise JobNotFoundError(f"Job {job_id} not found")
+
+    if requires_publication_readback(job):
+        raise EngineError(f"Job {job_id} requires canonical publication readback")
+
+    if requires_inference_recovery(job):
+        raise EngineError(f"Job {job_id} requires A05 product recovery")
 
     # Job must be in UNCERTAIN_EXTERNAL_EFFECT status
     current_status = JobStatus(job.status)
@@ -398,9 +409,11 @@ async def reconcile_uncertain_effect(
     # Find the most recent effect attempt for this job
     statement = (
         select(EffectAttempt)
-        .where(EffectAttempt.job_id == job_id)
+        .where(EffectAttempt.job_id == job_id, EffectAttempt.idempotency_key == job.idempotency_key)
         .order_by(EffectAttempt.reconciliation_attempt.desc())
         .limit(1)
+        .execution_options(populate_existing=True)
+        .with_for_update()
     )
 
     result = await session.execute(statement)
@@ -474,4 +487,5 @@ async def run_worker_once(
         worker_id=worker_id,
         now=now,
         lease_duration=timedelta(minutes=5),
+        eligibility=Job.job_type != "ProductStrategyJob",
     )

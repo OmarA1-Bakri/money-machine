@@ -41,13 +41,16 @@ class PromptVersionRepository(Repository[PromptVersion]):
 
     model = PromptVersion
 
-    async def by_reference(self, reference: str) -> PromptVersion | None:
+    async def by_reference(
+        self, reference: str, *, populate_existing: bool = False
+    ) -> PromptVersion | None:
         """The highest version recorded for one prompt reference."""
         statement = (
             select(PromptVersion)
             .where(PromptVersion.prompt_reference == reference)
             .order_by(PromptVersion.version.desc())
             .limit(1)
+            .execution_options(populate_existing=populate_existing)
         )
         return (await self.session.execute(statement)).scalars().one_or_none()
 
