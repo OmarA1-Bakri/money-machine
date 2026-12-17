@@ -20,6 +20,7 @@ from sqlalchemy import select
 from money_machine.domain.enums import JobStatus, RetryClass
 from money_machine.orchestration.reconciliation import (
     lock_current_job,
+    requires_inference_recovery,
     requires_publication_readback,
 )
 from money_machine.orchestration.retry import evaluate_retry
@@ -397,6 +398,9 @@ async def reconcile_uncertain_effect(
     if requires_publication_readback(job):
         raise EngineError(f"Job {job_id} requires canonical publication readback")
 
+    if requires_inference_recovery(job):
+        raise EngineError(f"Job {job_id} requires A05 product recovery")
+
     # Job must be in UNCERTAIN_EXTERNAL_EFFECT status
     current_status = JobStatus(job.status)
     if current_status != JobStatus.UNCERTAIN_EXTERNAL_EFFECT:
@@ -483,4 +487,5 @@ async def run_worker_once(
         worker_id=worker_id,
         now=now,
         lease_duration=timedelta(minutes=5),
+        eligibility=Job.job_type != "ProductStrategyJob",
     )

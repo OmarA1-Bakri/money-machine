@@ -34,7 +34,10 @@ def _production_service_block(service_name: str) -> str:
 
 
 def _compose_config(
-    environment: dict[str, str], *, compose_file: str = "compose.yaml"
+    environment: dict[str, str],
+    *,
+    compose_file: str = "compose.yaml",
+    profiles: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     process_environment = {
         name: value for name, value in os.environ.items() if not name.startswith("COMPOSE_")
@@ -57,6 +60,7 @@ def _compose_config(
                 "compose",
                 "-f",
                 compose_file,
+                *(arg for profile in profiles for arg in ("--profile", profile)),
                 "config",
                 "--no-path-resolution",
                 "--format",
@@ -89,19 +93,34 @@ def test_production_compose_keeps_uncommissioned_processes_fail_closed() -> None
 
 
 def test_production_compose_cli_resolves_private_service_configuration() -> None:
+    environment = {
+        "POSTGRES_DB": "money_machine",
+        "POSTGRES_USER": "money_machine",
+        "POSTGRES_PASSWORD": "ci-validation-only",
+        "CONSOLE_HOST": "console.example.test",
+        "CONSOLE_PASSWORD_HASH": "$2a$14$" + "A" * 53,
+    }
+    default_config = _compose_config(environment, compose_file="compose.prod.yaml")
+    assert set(default_config["services"]) == {
+        "api",
+        "migrate",
+        "postgres",
+        "scheduler",
+        "web",
+        "worker",
+    }
+
     config = _compose_config(
-        {
-            "POSTGRES_DB": "money_machine",
-            "POSTGRES_USER": "money_machine",
-            "POSTGRES_PASSWORD": "ci-validation-only",
-        },
+        environment,
         compose_file="compose.prod.yaml",
+        profiles=("ingress",),
     )
     services = cast(dict[str, dict[str, Any]], config["services"])
-    assert set(services) == {"api", "postgres", "scheduler", "web", "worker"}
+    assert set(services) == {"api", "caddy", "migrate", "postgres", "scheduler", "web", "worker"}
 
     dockerfiles = {
         "api": "infra/docker/api.Dockerfile",
+        "migrate": "infra/docker/api.Dockerfile",
         "scheduler": "infra/docker/api.Dockerfile",
         "web": "infra/docker/web.Dockerfile",
         "worker": "infra/docker/api.Dockerfile",
@@ -113,11 +132,47 @@ def test_production_compose_cli_resolves_private_service_configuration() -> None
         assert (ROOT / dockerfile).is_file(), dockerfile
 
     for service_name, service in services.items():
-        assert not service.get("ports"), service_name
         assert service.get("network_mode") != "host", service_name
+        if service_name != "caddy":
+            assert not service.get("ports"), service_name
+
+    caddy = services["caddy"]
+    assert [port["target"] for port in caddy["ports"]] == [443]
+    assert caddy["profiles"] == ["ingress"]
+    assert caddy["entrypoint"] == ["/bin/sh", "/usr/local/bin/money-machine-update"]
+    assert caddy["command"] == ["serve-console"]
+    # Compose escapes dollar signs when rendering a reusable configuration.
+    rendered_hash = caddy["environment"]["CONSOLE_PASSWORD_HASH"]
+    assert rendered_hash.replace("$$", "$") == environment["CONSOLE_PASSWORD_HASH"]
+    assert set(caddy["networks"]) & set(services["web"]["networks"])
+    assert not set(caddy["networks"]) & set(services["api"]["networks"])
+    assert not set(caddy["networks"]) & set(services["postgres"]["networks"])
 
     for service_name in ("worker", "scheduler"):
         assert services[service_name]["restart"] == "no", service_name
+        assert services[service_name]["scale"] == 0, service_name
+
+    migrate = services["migrate"]
+    assert migrate["command"] == ["alembic", "upgrade", "head"]
+    assert migrate["restart"] == "no"
+    assert migrate["pull_policy"] == "never"
+    assert migrate["depends_on"]["postgres"]["condition"] == "service_healthy"
+    for service_name in ("api", "worker", "scheduler"):
+        service = services[service_name]
+        assert service["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
+        assert service["image"] == migrate["image"]
+        assert service["pull_policy"] == "never"
+    assert services["web"]["depends_on"]["api"]["condition"] == "service_healthy"
+    assert caddy["depends_on"]["web"]["condition"] == "service_healthy"
+    assert "/readiness" in " ".join(services["web"]["healthcheck"]["test"])
+
+    for service_name in ("api", "worker"):
+        assert any(
+            volume["type"] == "volume"
+            and volume["source"] == "artifacts"
+            and volume["target"] == "/app/runtime/artifacts"
+            for volume in services[service_name]["volumes"]
+        )
 
 
 def test_compose_shares_one_interpolated_database_contract() -> None:

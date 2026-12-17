@@ -35,8 +35,11 @@ from money_machine.application.build_settlement import (
     verify_prior_build_rollbacks,
 )
 from money_machine.application.build_spec import BuildSpecError
+from money_machine.application.inference_authorization import current_grant
+from money_machine.application.inference_recovery import restore_strategy
 from money_machine.application.primary_qa_input import load_primary_qa_input
 from money_machine.application.primary_qa_settlement import lock_qa_lease, stage_primary_qa
+from money_machine.application.product_inference import InferenceRuntime, execute_strategy
 from money_machine.application.simulated_dedupe import load_dedupe_inputs, stage_dedupe
 from money_machine.application.variant_build_input import (
     VariantBuildInputError,
@@ -53,6 +56,7 @@ from money_machine.domain.errors import InvalidTransitionError
 from money_machine.domain.events import EventName
 from money_machine.domain.models.jobs import AgentResult, JobEnvelope
 from money_machine.integrations.llm.fake_provider import FakeLLMProvider
+from money_machine.integrations.llm.inference_trace import InferenceTrace
 from money_machine.orchestration._foundation import unavailable
 from money_machine.orchestration.event_dispatcher import EventDispatcher
 from money_machine.orchestration.leases import (
@@ -269,12 +273,25 @@ async def _execute_job_with_runner(
     now: datetime,
     *,
     simulation_evidence_root: Path | None = None,
+    inference: InferenceRuntime | None = None,
 ) -> AgentResult | None:
     """Execute one job via AgentRunner, persist result, emit events, create successors.
 
     Returns the AgentResult on success, or None if execution failed.
     This is the REAL claim path: claim → execute → persist → event → successor.
     """
+    if job.job_type == "ProductStrategyJob":
+        if inference is None:
+            return None
+        job_id = job.id
+        try:
+            return await execute_strategy(
+                uow.session, runner, _job_envelope(job), worker_id, inference
+            )
+        except Exception:
+            await uow.rollback()
+            LOGGER.warning("Refused A05 inference or settlement for job %s", job_id)
+            return None
     if job.job_type == "DedupeJob":
         return await _execute_leased_dedupe(runner, uow, job, worker_id, now)
     if job.job_type == "ProductBuildJob":
@@ -944,27 +961,45 @@ async def _execute_leased_simulation_variant(
         return None
 
 
-async def _worker_loop() -> None:
+async def recover_inference(
+    session: AsyncSession, job_id: UUID, run_id: UUID, trace: InferenceTrace
+) -> bool:
+    """Settle only a held original run. Caller owns the transaction."""
+    job = await session.get(
+        Job, job_id, populate_existing=True, with_for_update={"skip_locked": True}
+    )
+    if job is None or job.status not in (JobStatus.BLOCKED, JobStatus.UNCERTAIN_EXTERNAL_EFFECT):
+        return False
+    return await restore_strategy(session, job, run_id, trace)
+
+
+async def _worker_loop(*, inference: InferenceRuntime | None = None) -> bool | None:
     """Main worker loop: claim jobs, execute via AgentRunner, emit events, create successors.
 
     Wave 9: Runs when commissioning evidence gates pass per D-0028.
     Claims READY jobs, invokes AgentRunner, persists results, emits events, spawns successors.
     """
-    settings = load_runtime_settings()
+    settings = load_runtime_settings() if inference is None else inference.settings
+    provider = (
+        FakeLLMProvider()
+        if inference is None
+        else inference.provider(current_grant(inference.read_grant, inference.job_id))
+    )
     engine = create_engine(settings.database)
 
     # Verify database connectivity
     if not await check_connectivity(engine):
         LOGGER.error("Database unreachable; cannot start worker")
-        return
+        await engine.dispose()
+        return False
 
     LOGGER.info("Database connectivity verified; starting worker loop")
 
-    # Initialize AgentRunner with FakeLLMProvider (Wave 9 determinism)
+    # Config alone never enables model-backed jobs.
     repo_root = Path(__file__).parent.parent.parent.parent
     runner = AgentRunner.from_repository_root(
         repo_root,
-        provider=FakeLLMProvider(),
+        provider=provider,
     )
     simulation_evidence_root = None
     if os.environ.get("MONEY_MACHINE_ENABLE_SIMULATED_BUILDS") == "1":
@@ -996,6 +1031,14 @@ async def _worker_loop() -> None:
                             Job.allowed_mode == AutonomyMode.SIMULATION.value,
                         ),
                     )
+                if inference is None:
+                    eligibility = and_(eligibility, Job.job_type != "ProductStrategyJob")
+                else:
+                    eligibility = and_(
+                        Job.job_type == "ProductStrategyJob",
+                        Job.owner_agent_id == "A05",
+                        Job.id == inference.job_id,
+                    )
                 # Claim one READY job
                 job = await claim_ready_job(
                     uow.session,
@@ -1006,6 +1049,8 @@ async def _worker_loop() -> None:
                 )
 
                 if job is None:
+                    if inference is not None:
+                        return False
                     # No jobs available; wait and retry
                     await asyncio.sleep(CLAIM_POLL_INTERVAL.total_seconds())
                     continue
@@ -1023,19 +1068,23 @@ async def _worker_loop() -> None:
                     # Keep the claim durable if a lease-fenced settlement rolls back.
                     await uow.commit()
 
-                await _execute_job_with_runner(
+                # A05 commits its claim with the run and budget reservation.
+                result = await _execute_job_with_runner(
                     runner,
                     uow,
                     job,
                     worker_id,
                     now,
                     simulation_evidence_root=simulation_evidence_root,
+                    inference=inference,
                 )
+                if inference is not None:
+                    return result is not None and result.status == AgentRunStatus.SUCCESS
     finally:
         await engine.dispose()
 
 
-def main() -> int:
+def main(*, inference: InferenceRuntime | None = None) -> int:
     """Worker entrypoint with conditional Exit 78 lift (Wave 9).
 
     Checks commissioning evidence gates per D-0028. When gates pass, runs the production
@@ -1054,6 +1103,8 @@ def main() -> int:
     # Gates pass: lift Exit 78 and run production claim loop
     LOGGER.info("Commissioning evidence gates PASS; worker lifts Exit 78 and starts claim loop")
     try:
+        if inference is not None:
+            return 0 if asyncio.run(_worker_loop(inference=inference)) else 1
         asyncio.run(_worker_loop())
         return 0
     except KeyboardInterrupt:

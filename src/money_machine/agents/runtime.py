@@ -28,6 +28,7 @@ from money_machine.agents.base import (
     assert_production_executable,
     parse_system_prompt_reference,
 )
+from money_machine.agents.implementations.product_strategy import A05ProductStrategy
 from money_machine.agents.prompt_store import PromptStore
 from money_machine.agents.registry import AgentRegistry
 from money_machine.agents.review_subagent import ReviewSubagentBounds, ReviewSubagentCoordinator
@@ -38,6 +39,7 @@ from money_machine.domain.events import TelemetryEventName
 from money_machine.domain.models.common import ContractError
 from money_machine.domain.models.jobs import AgentResult, JobEnvelope
 from money_machine.integrations.llm.interface import LLMCallMetadata, LLMProvider
+from money_machine.integrations.llm.openai_provider import OpenAIProvider
 from money_machine.integrations.posthog.client import PostHogClient
 from money_machine.observability.agent_runs import AgentRunObserver
 from money_machine.observability.correlation import CorrelationContext
@@ -122,6 +124,8 @@ class AgentRunner:
         production: bool = True,
         run_at: datetime | None = None,
         lease_owner: str | None = None,
+        inference_provider: OpenAIProvider | None = None,
+        inference_checkpoint: Callable[[AgentResult], Awaitable[None]] | None = None,
         simulation_terminal_fence: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[AgentResult, AgentRunReceipt]:
         """Execute one agent for a job and return its durable receipt.
@@ -139,6 +143,18 @@ class AgentRunner:
         logical_run_at = run_at or datetime.now(tz=UTC)
         definition = self.definition_for_job(job)
         durable_start = definition.agent_id == "A07"
+        inference = agent.inference if isinstance(agent, A05ProductStrategy) else None
+        if (inference is not None or inference_provider is not None) and (
+            definition.agent_id != "A05"
+            or job.job_type != "ProductStrategyJob"
+            or not production
+            or not lease_owner
+            or inference is None
+            or inference_provider is None
+            or session.in_nested_transaction()
+        ):
+            raise AgentRegistryError("inference requires a dedicated authorized A05 lease")
+        provider = inference_provider if inference_provider is not None else self._provider
         leased_qa = (
             not production
             and definition.agent_id == "A09"
@@ -208,11 +224,11 @@ class AgentRunner:
             prompt_reference=prompt_version.prompt_reference,
             prompt_sha256=prompt_version.sha256,
             run_number=await observer.next_run_number(job.job_id),
-            model=None if leased else _provider_model_name(self._provider),
+            model=None if leased else _provider_model_name(provider),
             input_payload=dict(job.input),
         )
         observation_context.started_at = logical_run_at
-        if durable_start or leased:
+        if durable_start or leased or inference is not None:
             if observer.uow.session is not session or not lease_owner:
                 raise AgentRegistryError(
                     "leased execution requires the owning job session and lease"
@@ -234,7 +250,7 @@ class AgentRunner:
             owning_run_id=run_id,
             agent_id=definition.agent_id,
             allowed_tools=frozenset(definition.allowed_tools),
-            provider=self._provider,
+            provider=provider,
             tool_registry=self._tool_registry,
             bounds=ReviewSubagentBounds.from_definition(definition),
         )
@@ -246,7 +262,7 @@ class AgentRunner:
             prompt_reference=prompt_version.prompt_reference,
             prompt_sha256=prompt_version.sha256,
             prompt_version=prompt_version.version,
-            provider=self._provider,
+            provider=provider,
             run_at=logical_run_at,
             lease_owner=lease_owner,
             tool_registry=self._tool_registry,
@@ -311,7 +327,7 @@ class AgentRunner:
             identity_error = "agent result must cite the run id assigned by AgentRunner"
         elif result.job_id != job.job_id:
             identity_error = "agent result job_id must match the job envelope"
-        elif (durable_start or leased) and (
+        elif (durable_start or leased or inference is not None) and (
             result.agent_id != definition.agent_id
             or result.agent_definition_version != definition.contract_version
             or result.prompt_reference != prompt_version.prompt_reference
@@ -331,19 +347,24 @@ class AgentRunner:
 
         if simulation_terminal_fence is not None:
             await simulation_terminal_fence()
+        if inference is not None and inference_checkpoint is not None:
+            await inference_checkpoint(result)
         completed_at = datetime.now(tz=UTC)
         if completed_at < observation_context.started_at:
             completed_at = observation_context.started_at
+        metadata = inference.metadata if inference is not None else None
         run = await observer.finalize_run(
             observation_context,
             status=result.status,
+            token_count=metadata.total_tokens if metadata else None,
+            cost_usd=metadata.cost_usd if metadata else None,
             output=dict(result.output),
             error=result.error,
             completed_at=completed_at,
         )
         if commit_terminal_run:
             await observer.uow.commit()
-        receipt = _receipt_from_run(run, error=result.error)
+        receipt = _receipt_from_run(run, error=result.error, metadata=metadata)
         return result, receipt
 
     async def _load_database_definition(

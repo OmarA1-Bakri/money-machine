@@ -205,6 +205,11 @@ def requires_publication_readback(job: Job) -> bool:
     )
 
 
+def requires_inference_recovery(job: Job) -> bool:
+    """Identify A05 jobs whose effects require product recovery."""
+    return job.job_type == "ProductStrategyJob" and job.owner_agent_id == "A05"
+
+
 async def lock_current_job(session: AsyncSession, job_id: UUID) -> Job | None:
     """Lock the job and overwrite any older version cached by the session."""
     return await session.scalar(
@@ -223,6 +228,8 @@ async def _lock_uncertain_effect(
         raise ValueError(f"job {job_id} not found")
     if requires_publication_readback(job):
         raise ValueError(f"job {job_id} requires canonical publication readback")
+    if requires_inference_recovery(job):
+        raise ValueError(f"job {job_id} requires A05 product recovery")
     if job.status != JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value:
         raise ValueError(f"job {job_id} is {job.status}, expected UNCERTAIN_EXTERNAL_EFFECT")
 

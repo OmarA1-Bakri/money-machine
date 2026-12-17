@@ -43,6 +43,10 @@ class OpenAIProvider(LLMProvider):
         api_key: str | None = None,
         base_url: str | None = None,
         default_model: str | None = None,
+        *,
+        project: str | None = None,
+        max_completion_tokens: int | None = None,
+        transport: httpx.MockTransport | None = None,
     ):
         """Initialize OpenAI provider with optional overrides.
 
@@ -54,6 +58,9 @@ class OpenAIProvider(LLMProvider):
         Raises:
             LLMProviderError: If API key is not provided or found in environment
         """
+        self._project = project
+        self._max_completion_tokens = max_completion_tokens
+        self._transport = transport
         self._api_key = api_key or os.environ.get("OPENAI_API_KEY")
         if not self._api_key:
             raise LLMProviderError(
@@ -90,7 +97,7 @@ class OpenAIProvider(LLMProvider):
         json_schema = pydantic_to_json_schema(response_model)
 
         # Build request payload per OpenAI Chat Completions API (September 2026)
-        request_payload = {
+        request_payload: dict[str, Any] = {
             "model": model_name,
             "messages": messages,
             "response_format": {
@@ -103,6 +110,9 @@ class OpenAIProvider(LLMProvider):
             },
         }
 
+        if self._max_completion_tokens is not None:
+            request_payload["max_completion_tokens"] = self._max_completion_tokens
+            retries = 0
         last_error: Exception | None = None
         for attempt in range(retries + 1):
             try:
@@ -122,7 +132,9 @@ class OpenAIProvider(LLMProvider):
                 # Extract metadata
                 usage = response_data.get("usage", {})
                 metadata = LLMCallMetadata(
-                    model_name=model_name,
+                    model_name=response_data.get("model", model_name),
+                    response_id=response_data.get("id"),
+                    request_id=response_data.get("_request_id"),
                     prompt_version=prompt_version,
                     prompt_tokens=usage.get("prompt_tokens"),
                     completion_tokens=usage.get("completion_tokens"),
@@ -168,15 +180,24 @@ class OpenAIProvider(LLMProvider):
             httpx.HTTPStatusError: If HTTP status is not 2xx
             httpx.RequestError: For other HTTP errors
         """
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(transport=self._transport, trust_env=False) as client:
             response = await client.post(
                 f"{self._base_url}/chat/completions",
                 json=payload,
                 headers={
                     "Authorization": f"Bearer {self._api_key}",
                     "Content-Type": "application/json",
+                    **({"OpenAI-Project": self._project} if self._project else {}),
                 },
                 timeout=timeout,
             )
             response.raise_for_status()
-            return response.json()
+            data = response.json()
+            if self._max_completion_tokens is not None:
+                data["_request_id"] = response.headers.get("x-request-id")
+            if self._max_completion_tokens is not None and (
+                data.get("model") != payload["model"]
+                or data["choices"][0].get("finish_reason") != "stop"
+            ):
+                raise LLMProviderError("unexpected model or incomplete response")
+            return data

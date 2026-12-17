@@ -5,9 +5,11 @@ x-database-environment: &database-environment
   POSTGRES_USER: ${POSTGRES_USER:-money_machine}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
   DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-money_machine}@postgres:5432/${POSTGRES_DB:-money_machine}
-  DATABASE_PASSWORD: ${POSTGRES_PASSWORD}
+  DATABASE_PASSWORD: ${POSTGRES_PASSWORD:-}
 
 x-python-service: &python-service
+  image: ${COMPOSE_PROJECT_NAME:-money-machine-prod}-python
+  pull_policy: never
   build:
     context: .
     dockerfile: infra/docker/api.Dockerfile
@@ -15,8 +17,9 @@ x-python-service: &python-service
     <<: *database-environment
     APP_ENV: production
   depends_on:
-    postgres:
-      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+  networks: [backend]
   restart: unless-stopped
 
 services:
@@ -26,18 +29,33 @@ services:
       <<: *database-environment
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    networks: [backend]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$${POSTGRES_PASSWORD}" psql --no-password --host=127.0.0.1
+          --username="$${POSTGRES_USER}" --dbname="$${POSTGRES_DB}" --command='SELECT 1'
       interval: 5s
       timeout: 3s
       retries: 15
       start_period: 10s
     restart: unless-stopped
 
+  migrate:
+    <<: *python-service
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   api:
     <<: *python-service
     expose:
       - "8000"
+    volumes:
+      - artifacts:/app/runtime/artifacts:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
       interval: 10s
@@ -53,20 +71,66 @@ services:
       API_BASE_URL: http://api:8000
     expose:
       - "3000"
+    networks: [backend, ingress]
     depends_on:
       api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          Promise.all(['http://127.0.0.1:3000/api/live', process.env.API_BASE_URL + '/readiness']
+          .map(url => fetch(url, {signal: AbortSignal.timeout(3000)})))
+          .then(results => process.exit(results.every(result => result.ok) ? 0 : 1), () => process.exit(1))
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    profiles: [ingress]
+    entrypoint: ["/bin/sh", "/usr/local/bin/money-machine-update"]
+    command: ["serve-console"]
+    environment:
+      CONSOLE_HOST: ${CONSOLE_HOST:-}
+      CONSOLE_PASSWORD_HASH: ${CONSOLE_PASSWORD_HASH:-}
+    ports:
+      - "443:443"
+    networks: [ingress]
+    volumes:
+      - ./infra/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./infra/deploy/update.sh:/usr/local/bin/money-machine-update:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      web:
         condition: service_healthy
     restart: unless-stopped
 
   worker:
     <<: *python-service
+    scale: 0
     command: ["python", "-m", "money_machine.orchestration.worker"]
+    volumes:
+      - artifacts:/app/runtime/artifacts
     restart: "no"
 
   scheduler:
     <<: *python-service
+    scale: 0
     command: ["python", "-m", "money_machine.orchestration.scheduler"]
     restart: "no"
 
 volumes:
   postgres-data:
+  artifacts:
+  caddy-data:
+  caddy-config:
+
+networks:
+  backend:
+  ingress:

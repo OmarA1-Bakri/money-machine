@@ -6,12 +6,21 @@ import hashlib
 from pathlib import Path
 from typing import Final
 
+import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from money_machine.agents.prompt_store import PromptStore
 from money_machine.persistence.seed import SEEDED_CONFIG_FILES, seed
 from money_machine.persistence.tables import AgentDefinition, ConfigReference, PromptVersion, Shop
+
+A05_RUNTIME_PROMPT: Final = (
+    "prompts/agents/A05/v1.md",
+    "agent://A05/system/v1",
+    1,
+    "2f1b8b3b2b74eeeea76716598f3bfd0303767810241b2c26eb4f1e235bd9495f",
+)
+"""The A05 v1 prompt identity and content hash the staged tree must seed."""
 
 A08_RUNTIME_PROMPT: Final = (
     "prompts/agents/A08/v1.md",
@@ -42,6 +51,7 @@ CANONICAL_PROMPT_INVENTORY: Final = (
         1,
         "eb6f318264a5cddda1c6cddde143d9e6accba4c732d0b725226d0e5f36f4fa2b",
     ),
+    A05_RUNTIME_PROMPT,
     (
         "prompts/agents/A06/v1.md",
         "agent://A06/system/v1",
@@ -178,11 +188,11 @@ async def prompt_inventory(session: AsyncSession) -> list[tuple[str, str, int, s
 
 def assert_canonical_prompt_inventory(observed: list[tuple[str, str, int, str]]) -> None:
     """Assert exactly the canonical prompt rows, once each, with no derived expectation."""
-    assert len(CANONICAL_PROMPT_INVENTORY) == 22
-    assert len(observed) == 22
-    assert len({source_path for source_path, _, _, _ in observed}) == 22
-    assert len({reference for _, reference, _, _ in observed}) == 22
-    assert len({digest for _, _, _, digest in observed}) == 22
+    assert len(CANONICAL_PROMPT_INVENTORY) == 23
+    assert len(observed) == 23
+    assert len({source_path for source_path, _, _, _ in observed}) == 23
+    assert len({reference for _, reference, _, _ in observed}) == 23
+    assert len({digest for _, _, _, digest in observed}) == 23
     assert set(observed) == set(CANONICAL_PROMPT_INVENTORY)
     assert A08_RUNTIME_PROMPT in observed
     assert A09_RUNTIME_PROMPT in observed
@@ -197,7 +207,7 @@ async def test_seed_inserts_the_canonical_configuration(
 
     assert report.shops_created == 1
     assert report.agents_created == 16
-    assert report.prompt_versions_created == 22
+    assert report.prompt_versions_created == 23
     assert report.config_references_created == len(SEEDED_CONFIG_FILES)
     assert report.changed
     assert_canonical_prompt_inventory(await prompt_inventory(session))
@@ -291,17 +301,24 @@ async def test_seed_records_the_a09_runtime_prompt_identity(
     assert row.sha256 == actual
 
 
-async def test_seed_records_the_a08_runtime_prompt_identity(
+@pytest.mark.parametrize(
+    ("agent_id", "expected"),
+    [("A05", A05_RUNTIME_PROMPT), ("A08", A08_RUNTIME_PROMPT)],
+    ids=["A05", "A08"],
+)
+async def test_seed_records_loadable_runtime_prompt_identity(
     session: AsyncSession,
     repository_root: Path,
+    agent_id: str,
+    expected: tuple[str, str, int, str],
 ) -> None:
-    """A08 v1 is one row, loadable at its exact reference, version and content hash."""
+    """Each v1 asset seeds one row and loads at its exact reference, version and hash."""
     await seed(session, repository_root=repository_root)
 
     rows = (
         (
             await session.execute(
-                select(PromptVersion).where(PromptVersion.source_path == A08_RUNTIME_PROMPT[0])
+                select(PromptVersion).where(PromptVersion.source_path == expected[0])
             )
         )
         .scalars()
@@ -310,10 +327,10 @@ async def test_seed_records_the_a08_runtime_prompt_identity(
 
     assert len(rows) == 1
     row = rows[0]
-    assert (row.source_path, row.prompt_reference, row.version, row.sha256) == A08_RUNTIME_PROMPT
+    assert (row.source_path, row.prompt_reference, row.version, row.sha256) == expected
     payload = (repository_root / row.source_path).read_bytes()
     assert row.sha256 == hashlib.sha256(payload).hexdigest()
-    assert PromptStore(repository_root).load("A08", "v1", row.sha256) == payload.decode("utf-8")
+    assert PromptStore(repository_root).load(agent_id, "v1", row.sha256) == payload.decode("utf-8")
 
 
 async def test_seed_never_writes_autonomy_or_rule_values(
