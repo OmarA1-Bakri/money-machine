@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).parents[2]
 GRANT_PATH = "/run/money-machine/a05-grants"
@@ -74,6 +75,30 @@ def test_inference_overlay_leaves_production_services_unchanged(
     assert all(opted_in["services"][name] == service for name, service in base["services"].items())
 
 
+@pytest.mark.parametrize("target", [GRANT_PATH, TRACE_PATH])
+def test_inference_bind_explicitly_disables_host_path_creation(target: str) -> None:
+    overlay = yaml.safe_load((ROOT / "compose.inference.yaml").read_text(encoding="utf-8"))
+    volumes = cast(list[dict[str, Any]], overlay["services"]["a05-inference"]["volumes"])
+    (mount,) = [volume for volume in volumes if volume["target"] == target]
+    assert mount["type"] == "bind"
+    assert mount["bind"]["create_host_path"] is False
+
+
+def _assert_rendered_bind_disables_host_path_creation(mount: dict[str, Any]) -> None:
+    # Compose can omit false values, including the resulting empty bind object.
+    assert mount.get("bind", {}).get("create_host_path", False) is False, mount
+
+
+@pytest.mark.parametrize("mount", [{}, {"bind": {}}, {"bind": {"create_host_path": False}}])
+def test_rendered_bind_allows_omitted_false(mount: dict[str, Any]) -> None:
+    _assert_rendered_bind_disables_host_path_creation(mount)
+
+
+def test_rendered_bind_rejects_host_path_creation() -> None:
+    with pytest.raises(AssertionError, match="create_host_path"):
+        _assert_rendered_bind_disables_host_path_creation({"bind": {"create_host_path": True}})
+
+
 def test_inference_service_requires_explicit_job_and_scopes_configuration(
     inference_env: dict[str, str],
 ) -> None:
@@ -116,5 +141,5 @@ def test_inference_service_requires_explicit_job_and_scopes_configuration(
         mount = mounts[target]
         assert mount["type"] == "bind"
         assert Path(mount["source"]) == Path(inference_env[setting])
-        assert mount["bind"]["create_host_path"] is False
+        _assert_rendered_bind_disables_host_path_creation(mount)
         assert mount.get("read_only", False) is (target == GRANT_PATH)

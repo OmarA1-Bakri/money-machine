@@ -1,4 +1,4 @@
-"""Attach files to one leased Etsy draft under a current owner-signed grant."""
+"""Attach or recover files for one Etsy draft under a current owner-signed grant."""
 
 from __future__ import annotations
 
@@ -28,7 +28,9 @@ def _required(name: str) -> str:
     return value
 
 
-async def _attach_configured(job_id: UUID, lease_owner: str) -> tuple[AttachmentReceipt, ...]:
+async def _attach_configured(
+    job_id: UUID, lease_owner: str | None
+) -> tuple[AttachmentReceipt, ...]:
     settings = load_runtime_settings()
     if settings.environment is not RuntimeEnvironment.PRODUCTION:
         raise PermissionError("Etsy attachment CLI requires production settings")
@@ -54,10 +56,19 @@ async def _attach_configured(job_id: UUID, lease_owner: str) -> tuple[Attachment
             access_token=access_token,
             authorize=reader.authorizer(grant),
             mode="draft",
+            settle_on_attach=True,
         )
-        return await runtime.attach(job_id, lease_owner)
+        return await _run(runtime, job_id, lease_owner)
     finally:
         await engine.dispose()
+
+
+async def _run(
+    runtime: EtsyAttachmentRuntime, job_id: UUID, lease_owner: str | None
+) -> tuple[AttachmentReceipt, ...]:
+    if lease_owner is None:
+        return await runtime.recover(job_id)
+    return await runtime.attach(job_id, lease_owner)
 
 
 def main(argv: list[str] | None = None, *, runtime: EtsyAttachmentRuntime | None = None) -> int:
@@ -66,16 +77,24 @@ def main(argv: list[str] | None = None, *, runtime: EtsyAttachmentRuntime | None
         "--mode", choices=["draft"], help="enable the configured draft-only runtime"
     )
     parser.add_argument("--job-id", type=UUID)
-    parser.add_argument("--lease-owner")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--lease-owner")
+    action.add_argument(
+        "--recover", action="store_true", help="verify and settle without uploading"
+    )
     args = parser.parse_args(argv)
     if runtime is None and args.mode is None:
         print("authenticated_etsy_runtime_required", file=sys.stderr)
         return 78
-    if args.job_id is None or not args.lease_owner:
-        parser.error("--job-id and --lease-owner are required")
+    if args.job_id is None or (not args.recover and not args.lease_owner):
+        parser.error("--job-id and either --lease-owner or --recover are required")
     try:
-        attach = _attach_configured if runtime is None else runtime.attach
-        receipts = asyncio.run(attach(args.job_id, args.lease_owner))
+        operation = (
+            _attach_configured(args.job_id, args.lease_owner)
+            if runtime is None
+            else _run(runtime, args.job_id, args.lease_owner)
+        )
+        receipts = asyncio.run(operation)
     except Exception:
         # Provider errors, credentials and local storage references are private.
         print("etsy_attachments_refused_or_unreconciled", file=sys.stderr)
