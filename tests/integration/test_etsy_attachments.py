@@ -1,4 +1,6 @@
 import asyncio
+import json
+from base64 import b64encode
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -8,9 +10,11 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from money_machine.application import etsy_attachment_authorization as auth
 from money_machine.application.etsy_attachments import (
     JOB_TYPE,
     AttachmentScope,
@@ -416,3 +420,55 @@ async def test_grant_checked_again_at_wire_boundary(case: Case) -> None:
     with pytest.raises(DraftRunRefused, match="expired_or_revoked_grant"):
         await replace(case.runtime, authorize=authorize).attach(case.job_id, OWNER)
     assert case.remote.requests and case.remote.posts == 0
+
+
+async def test_signed_grant_revoked_during_final_binding_prevents_transport(
+    case: Case, engine: AsyncEngine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(UTC)
+    async with case.runtime.factory() as db:
+        job = await db.get_one(t.Job, case.job_id)
+    grant = auth.EtsyAttachmentGrant(
+        job_id=case.job_id,
+        workflow_id=job.workflow_id,
+        run_id="etsy-attachments-test",
+        package_sha256=PACKAGE_SHA,
+        target=case.runtime.target,
+        manifest=case.manifest,
+        mode="draft",
+        operations=("etsy.read_draft", "etsy.upload_file"),
+        budget_microusd=0,
+        valid_from=now - timedelta(minutes=1),
+        expires_at=now + timedelta(minutes=1),
+    )
+    private_key = Ed25519PrivateKey.generate()
+    payload = grant.model_dump_json().encode()
+    signature = private_key.sign(b"money-machine:etsy:attachment-grant:v1\x00" + payload)
+    slot = tmp_path / "active-grant.json"
+    slot.write_text(
+        json.dumps(
+            {"payload": b64encode(payload).decode(), "signature": b64encode(signature).decode()}
+        ),
+        encoding="utf-8",
+    )
+    slot_reads = 0
+
+    def read_slot(directory: Path) -> bytes:
+        nonlocal slot_reads
+        slot_reads += 1
+        return (directory / slot.name).read_bytes()
+
+    monkeypatch.setattr(auth, "_read_active_envelope", read_slot)
+    monkeypatch.setattr(auth, "_now", lambda: now)
+    reader = auth.SignedEtsyAttachmentGrantReader(tmp_path, private_key.public_key())
+    runtime = replace(case.runtime, authorize=reader.authorizer(reader.current(case.job_id)))
+
+    def revoke_during_binding(*_: object) -> None:
+        if slot_reads == 2 and slot.exists():
+            # The first SQL response after the pre-SQL grant check.
+            slot.unlink()
+
+    event.listen(engine.sync_engine, "after_cursor_execute", revoke_during_binding)
+    with pytest.raises(DraftRunRefused, match="attachment_grant_refused"):
+        await runtime.attach(case.job_id, OWNER)
+    assert case.remote.requests == []

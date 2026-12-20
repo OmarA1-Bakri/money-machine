@@ -50,11 +50,15 @@ def test_startup_refuses_outside_github_actions(tmp_path: Path) -> None:
         ("wrong-refusal", 1, "exit 78"),
         ("refusal-reached-database", 1, "Refusing worker reached the database"),
         ("launch-timeout", 124, "Terminated"),
+        ("inference-started", 1, "started automatically"),
+        ("inference-help-failed", 124, "A05 inference help probe failed"),
+        ("inference-mount-failed", 1, "A05 inference mount probe failed"),
+        ("inference-no-persistence", 1, "did not persist"),
         ("leaked-network", 1, "Rehearsal networks remain"),
         ("leaked-volume", 1, "Rehearsal volumes remain"),
     ],
 )
-def test_worker_probes_and_teardown(
+def test_startup_probes_and_teardown(
     tmp_path: Path, scenario: str, expected_status: int, diagnostic: str
 ) -> None:
     shell = shutil.which("sh")
@@ -76,6 +80,25 @@ case "$*" in
     echo 'InvalidCatalogNameError: database "ci_missing_database" does not exist' ;;
   *'rm --force migrate') touch "$RUNNER_TEMP/repaired" ;;
   *'inspect '*api|*'inspect '*web) echo healthy ;;
+  *' ps --all --quiet worker scheduler a05-inference')
+    if [ "$SCENARIO" = inference-started ]; then echo unexpected-inference; fi ;;
+  *' run '*-inference-help*' a05-inference --help')
+    case "$*" in *'-f compose.inference.yaml'*'--no-deps'*) ;; *) exit 2 ;; esac
+    if [ "$SCENARIO" = inference-help-failed ]; then exit 124; fi
+    echo 'usage: inference.py [-h] job_id' ;;
+  *' run '*-inference-mounts*' a05-inference -')
+    case "$*" in
+      *'-f compose.inference.yaml'*'--no-deps'*'--entrypoint python'*) ;;
+      *) exit 2 ;;
+    esac
+    test "$(cat "$MONEY_MACHINE_A05_GRANT_DIRECTORY/rehearsal-marker")" = ci-grant-mount
+    test "$MONEY_MACHINE_A05_OPENAI_API_KEY" = ci-validation-only
+    probe=$(cat)
+    printf '%s' "$probe" | grep -Fq ST_RDONLY
+    if [ "$SCENARIO" = inference-mount-failed ]; then exit 1; fi
+    if [ "$SCENARIO" != inference-no-persistence ]; then
+      echo ci-mlflow-mount > "$MONEY_MACHINE_A05_MLFLOW_DIRECTORY/rehearsal-marker"
+    fi ;;
   *' run '*-missing-evidence*)
     case "$*" in *'--volume '*':/app/prompts/agents:ro'*) ;; *) exit 2 ;; esac ;;
   *' run '*-commissioned*)
@@ -96,6 +119,8 @@ case "$*" in
       echo 'Database connectivity verified; starting worker loop'
     fi ;;
   *' ps '*com.docker.compose.service=worker*) echo leftover ;;
+  *' ps '*com.docker.compose.service=a05-inference*)
+    if [ "$SCENARIO" = inference-help-failed ]; then echo leftover-inference; fi ;;
   *' network ls '*)
     if [ "$SCENARIO" = leaked-network ]; then echo rehearsal_backend; fi ;;
   *' volume ls '*)
@@ -120,6 +145,7 @@ esac
             "RUNNER_TEMP": str(tmp_path),
             "CALLS": str(calls_file),
             "SCENARIO": scenario,
+            "MONEY_MACHINE_A05_OPENAI_API_KEY": "inherited-value-must-be-overridden",
         },
         capture_output=True,
         text=True,
@@ -133,6 +159,15 @@ esac
     assert calls.index("rm --force leftover") < calls.index("down --volumes")
     assert "network ls --filter label=com.docker.compose.project=" in calls
     assert "volume ls --filter label=com.docker.compose.project=" in calls
+    assert not list(tmp_path.glob("mm-startup.*"))
+    if scenario in {"success", "inference-mount-failed", "inference-no-persistence"}:
+        assert calls.index("a05-inference --help") < calls.index("a05-inference -\n")
+        assert calls.index("a05-inference -\n") < calls.index("down --volumes")
+    if scenario == "inference-help-failed":
+        assert "a05-inference -\n" not in calls
+        assert calls.index("rm --force leftover-inference") < calls.index("down --volumes")
+    if scenario == "inference-started":
+        assert "a05-inference --help" not in calls
     if scenario == "no-connectivity":
         inspections = [
             call
@@ -143,3 +178,4 @@ esac
     if scenario == "success":
         assert "Database connectivity verified; starting worker loop" in output
         assert "Commissioning evidence gates FAILED" in output
+        assert "read-only grant mount, and persistent MLflow mount passed" in output

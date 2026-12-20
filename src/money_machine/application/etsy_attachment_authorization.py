@@ -15,7 +15,10 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from money_machine.application.etsy_attachments import AttachmentScope, Authorize
+from money_machine.application.etsy_attachments import (
+    AttachmentScope,
+    RecheckableAttachmentAuthorizer,
+)
 from money_machine.domain.models._base import Sha256Hex, UtcDatetime
 from money_machine.integrations.etsy.api_adapter import DraftTarget, EtsyAccess
 from money_machine.integrations.etsy.attachment_manifest import AttachmentManifest
@@ -122,11 +125,11 @@ class SignedEtsyAttachmentGrantReader:
             raise PermissionError("Etsy attachment grant is outside its job or validity window")
         return grant
 
-    def authorizer(self, initial: EtsyAttachmentGrant) -> Authorize:
+    def authorizer(self, initial: EtsyAttachmentGrant) -> RecheckableAttachmentAuthorizer:
         approved_scope = initial.scope
         filenames = frozenset(file.filename for file in initial.manifest.files)
 
-        async def authorize(scope: AttachmentScope, access: EtsyAccess) -> None:
+        def verify(scope: AttachmentScope, access: EtsyAccess) -> None:
             if (
                 self.current(initial.job_id) != initial
                 or scope != approved_scope
@@ -143,4 +146,4 @@ class SignedEtsyAttachmentGrantReader:
             ):
                 raise PermissionError("Etsy attachment request is outside the current grant")
 
-        return authorize
+        return RecheckableAttachmentAuthorizer(verify)

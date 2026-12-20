@@ -17,6 +17,13 @@ POSTGRES_DB=money_machine_ci
 POSTGRES_USER=money_machine_ci
 POSTGRES_PASSWORD=ci-validation-only
 export COMPOSE_PROJECT_NAME COMPOSE_PROFILES POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD
+export MONEY_MACHINE_A05_GRANT_DIRECTORY="$scratch/a05-grants"
+export MONEY_MACHINE_A05_MLFLOW_DIRECTORY="$scratch/a05-mlflow"
+export MONEY_MACHINE_A05_OWNER_PUBLIC_KEY=ci-validation-only
+export MONEY_MACHINE_A05_OPENAI_PROJECT=ci-validation-only
+export MONEY_MACHINE_A05_OPENAI_MODEL=ci-validation-only
+export MONEY_MACHINE_A05_OPENAI_API_KEY=ci-validation-only
+export MONEY_MACHINE_A05_MLFLOW_EXPERIMENT_ID=0
 unset DOCKER_HOST DOCKER_CONTEXT
 
 docker_ci() {
@@ -29,7 +36,8 @@ compose() {
     limit=$1
     shift
     docker_ci "$limit" compose --env-file /dev/null --project-name "$COMPOSE_PROJECT_NAME" \
-        -f compose.prod.yaml -f "$scratch/isolation.yaml" "$@"
+        --profile a05-inference -f compose.prod.yaml -f compose.inference.yaml \
+        -f "$scratch/isolation.yaml" "$@"
 }
 
 cleanup() {
@@ -41,11 +49,13 @@ cleanup() {
     fi
     cleanup_status=0
     project_filter="label=com.docker.compose.project=$COMPOSE_PROJECT_NAME"
-    # A timed-out Compose client can leave a worker holding a network and volume.
-    workers=$(docker_ci 15s ps --all --quiet --filter "$project_filter" \
-        --filter label=com.docker.compose.service=worker) || cleanup_status=$?
-    for container in $workers; do
-        docker_ci 15s rm --force "$container" || cleanup_status=$?
+    # A timed-out Compose client can leave a one-off holding a network and volume.
+    for service in worker a05-inference; do
+        containers=$(docker_ci 15s ps --all --quiet --filter "$project_filter" \
+            --filter "label=com.docker.compose.service=$service") || cleanup_status=$?
+        for container in $containers; do
+            docker_ci 15s rm --force "$container" || cleanup_status=$?
+        done
     done
     compose 60s down --volumes --remove-orphans --rmi local || cleanup_status=$?
     for resource in container network volume; do
@@ -60,9 +70,15 @@ cleanup() {
         fi
     done
     rm -f "$scratch/isolation.yaml" "$scratch/failure.yaml" || cleanup_status=$?
-    if [ -d "$scratch/empty-agent-prompts" ]; then
-        rmdir "$scratch/empty-agent-prompts" || cleanup_status=$?
-    fi
+    for directory in "$MONEY_MACHINE_A05_GRANT_DIRECTORY" "$MONEY_MACHINE_A05_MLFLOW_DIRECTORY"; do
+        rm -f "$directory/rehearsal-marker" || cleanup_status=$?
+    done
+    for directory in "$scratch/empty-agent-prompts" \
+        "$MONEY_MACHINE_A05_GRANT_DIRECTORY" "$MONEY_MACHINE_A05_MLFLOW_DIRECTORY"; do
+        if [ -d "$directory" ]; then
+            rmdir "$directory" || cleanup_status=$?
+        fi
+    done
     rmdir "$scratch" || cleanup_status=$?
     if [ "$cleanup_status" -eq 0 ]; then
         echo "Verified rehearsal cleanup of containers, networks, and volumes."
@@ -98,6 +114,10 @@ services:
       DATABASE_URL: postgresql+asyncpg://money_machine_ci@postgres:5432/ci_missing_database
 YAML
 
+mkdir -m 755 "$MONEY_MACHINE_A05_GRANT_DIRECTORY"
+mkdir -m 700 "$MONEY_MACHINE_A05_MLFLOW_DIRECTORY"
+printf '%s\n' ci-grant-mount >"$MONEY_MACHINE_A05_GRANT_DIRECTORY/rehearsal-marker"
+
 compose 12m build api web
 failure=0
 compose 180s -f "$scratch/failure.yaml" up --no-build --wait --wait-timeout 150 web || failure=$?
@@ -130,8 +150,8 @@ for service in api web; do
 done
 echo "Alembic succeeded, API readiness passed against Postgres, and the console is healthy."
 
-idle=$(compose 15s ps --all --quiet worker scheduler)
-[ -z "$idle" ] || fail "A worker or scheduler container started automatically."
+idle=$(compose 15s ps --all --quiet worker scheduler a05-inference)
+[ -z "$idle" ] || fail "A worker, scheduler, or A05 inference container started automatically."
 
 connected_marker='Database connectivity verified; starting worker loop'
 commissioned="$COMPOSE_PROJECT_NAME-commissioned"
@@ -174,3 +194,34 @@ printf '%s\n' "$worker_log" | grep -Fq 'Commissioning evidence gates FAILED' ||
 if printf '%s\n' "$worker_log" | grep -Fq "$connected_marker"; then
     fail "Refusing worker reached the database."
 fi
+
+# Help exits in argument parsing before settings, jobs, or providers are opened.
+compose 45s run --rm --name "$COMPOSE_PROJECT_NAME-inference-help" --no-deps -T \
+    a05-inference --help || {
+    status=$?
+    echo "A05 inference help probe failed (exit $status)." >&2
+    exit "$status"
+}
+
+# Check the mounts in the same service as its configured user, with no application startup.
+compose 30s run --rm --name "$COMPOSE_PROJECT_NAME-inference-mounts" --no-deps -T \
+    --entrypoint python a05-inference - <<'PYTHON' || {
+import os
+from pathlib import Path
+
+grant = Path("/run/money-machine/a05-grants")
+mlflow = Path("/var/lib/money-machine/a05-mlflow")
+if (grant / "rehearsal-marker").read_text() != "ci-grant-mount\n":
+    raise SystemExit("A05 grant marker is unreadable or incorrect")
+if not os.statvfs(grant).f_flag & os.ST_RDONLY:
+    raise SystemExit("A05 grant mount is writable")
+(mlflow / "rehearsal-marker").write_text("ci-mlflow-mount\n")
+PYTHON
+    status=$?
+    echo "A05 inference mount probe failed (exit $status)." >&2
+    exit "$status"
+}
+[ -f "$MONEY_MACHINE_A05_MLFLOW_DIRECTORY/rehearsal-marker" ] &&
+    [ "$(cat "$MONEY_MACHINE_A05_MLFLOW_DIRECTORY/rehearsal-marker")" = ci-mlflow-mount ] ||
+    fail "A05 MLflow mount marker did not persist on the host."
+echo "A05 inference help, read-only grant mount, and persistent MLflow mount passed."

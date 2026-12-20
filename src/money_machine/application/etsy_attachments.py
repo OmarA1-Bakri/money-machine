@@ -57,6 +57,16 @@ Authorize = Callable[[AttachmentScope, EtsyAccess], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
+class RecheckableAttachmentAuthorizer:
+    """An authorizer whose grant can be verified synchronously at transport."""
+
+    recheck: Callable[[AttachmentScope, EtsyAccess], None]
+
+    async def __call__(self, scope: AttachmentScope, access: EtsyAccess) -> None:
+        self.recheck(scope, access)
+
+
+@dataclass(frozen=True, slots=True)
 class _Binding:
     scope: AttachmentScope
     attempt: int
@@ -131,6 +141,12 @@ class EtsyAttachmentRuntime:
                     raise DraftRunRefused("attachment_grant_refused") from None
                 if await self._binding(job_id, lease_owner) != binding:
                     raise DraftRunRefused("attachment_binding_changed")
+                if isinstance(authorizer, RecheckableAttachmentAuthorizer):
+                    # The signed grant may have changed while the binding query ran.
+                    try:
+                        authorizer.recheck(scope, access)
+                    except PermissionError:
+                        raise DraftRunRefused("attachment_grant_refused") from None
 
             adapter = EtsyAPIAdapter(
                 keystring=self.keystring,

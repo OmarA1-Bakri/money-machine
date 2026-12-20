@@ -35,6 +35,7 @@ from money_machine.application.build_settlement import (
     verify_prior_build_rollbacks,
 )
 from money_machine.application.build_spec import BuildSpecError
+from money_machine.application.etsy_attachments import JOB_TYPE as ETSY_ATTACHMENTS_JOB_TYPE
 from money_machine.application.inference_authorization import current_grant
 from money_machine.application.inference_recovery import restore_strategy
 from money_machine.application.primary_qa_input import load_primary_qa_input
@@ -1016,10 +1017,15 @@ async def _worker_loop(*, inference: InferenceRuntime | None = None) -> bool | N
 
             # Create a new session for each claim attempt
             async with unit_of_work(session_factory) as uow:
-                # Publication and screenshot jobs have no ordinary worker handler.
+                # Publication, screenshot, and Etsy attachment jobs use dedicated paths.
                 # Simulation variants require the opt-in that supplies evidence.
                 eligibility = Job.job_type.not_in(
-                    ("VariantPublishJob", "PublishListingJob", "ScreenshotJob")
+                    (
+                        "VariantPublishJob",
+                        "PublishListingJob",
+                        "ScreenshotJob",
+                        ETSY_ATTACHMENTS_JOB_TYPE,
+                    )
                 )
                 if simulation_evidence_root is None:
                     eligibility = and_(eligibility, Job.job_type != "VariantBuildJob")

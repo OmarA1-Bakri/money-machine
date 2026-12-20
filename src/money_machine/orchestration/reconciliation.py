@@ -10,6 +10,7 @@ from uuid import uuid5
 
 from sqlalchemy import select
 
+from money_machine.application.etsy_attachments import JOB_TYPE as ETSY_ATTACHMENTS_JOB_TYPE
 from money_machine.domain.enums import AutonomyMode, JobStatus
 from money_machine.domain.services.publication_attribution import PUBLICATION_JOB_TYPE
 from money_machine.orchestration.transition_guard import require_job_transition
@@ -230,6 +231,8 @@ async def _lock_uncertain_effect(
         raise ValueError(f"job {job_id} requires canonical publication readback")
     if requires_inference_recovery(job):
         raise ValueError(f"job {job_id} requires A05 product recovery")
+    if job.job_type == ETSY_ATTACHMENTS_JOB_TYPE:
+        raise ValueError(f"job {job_id} requires dedicated Etsy attachment recovery")
     if job.status != JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value:
         raise ValueError(f"job {job_id} is {job.status}, expected UNCERTAIN_EXTERNAL_EFFECT")
 
