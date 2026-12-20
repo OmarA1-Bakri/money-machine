@@ -1,0 +1,40 @@
+# Opt in with a provisioned production stack and one existing, authorized job:
+# docker compose -f compose.prod.yaml -f compose.inference.yaml run --rm --no-deps a05-inference JOB_UUID
+#
+# Supply the A05 values through protected deployment configuration. The host
+# bind sources must be absolute, pre-provisioned directories outside the checkout.
+# Keep the MLflow directory at mode 0700. Initialize tracking.sqlite3 with an
+# active experiment whose file artifact location is under /var/lib/money-machine/a05-mlflow.
+services:
+  a05-inference:
+    extends:
+      file: compose.prod.yaml
+      service: worker
+    profiles: [a05-inference]
+    scale: 0
+    restart: "no"
+    entrypoint: ["python", "-m", "money_machine.cli.inference"]
+    command: []
+    environment:
+      MONEY_MACHINE_A05_GRANT_DIRECTORY: /run/money-machine/a05-grants
+      MONEY_MACHINE_A05_OWNER_PUBLIC_KEY: ${MONEY_MACHINE_A05_OWNER_PUBLIC_KEY:?Set the pinned A05 owner public key}
+      MONEY_MACHINE_A05_OPENAI_PROJECT: ${MONEY_MACHINE_A05_OPENAI_PROJECT:?Set the authorized A05 OpenAI project}
+      MONEY_MACHINE_A05_OPENAI_MODEL: ${MONEY_MACHINE_A05_OPENAI_MODEL:?Set the authorized A05 OpenAI model}
+      MONEY_MACHINE_A05_OPENAI_API_KEY: ${MONEY_MACHINE_A05_OPENAI_API_KEY:?Supply the scoped A05 OpenAI credential}
+      MONEY_MACHINE_A05_MLFLOW_EXPERIMENT_ID: ${MONEY_MACHINE_A05_MLFLOW_EXPERIMENT_ID:?Set the existing private experiment ID}
+      MLFLOW_TRACKING_URI: sqlite:////var/lib/money-machine/a05-mlflow/tracking.sqlite3
+      MLFLOW_DISABLE_TELEMETRY: "true"
+      MLFLOW_ENABLE_OTLP_EXPORTER: "false"
+      MLFLOW_ENABLE_ASYNC_TRACE_LOGGING: "false"
+    volumes:
+      - type: bind
+        source: ${MONEY_MACHINE_A05_GRANT_DIRECTORY:?Set the host grant directory}
+        target: /run/money-machine/a05-grants
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MONEY_MACHINE_A05_MLFLOW_DIRECTORY:?Set the private host MLflow directory}
+        target: /var/lib/money-machine/a05-mlflow
+        bind:
+          create_host_path: false
