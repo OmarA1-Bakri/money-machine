@@ -88,3 +88,14 @@ jobs:
       - env:
           POSTGRES_PASSWORD: ci-validation-only
         run: docker compose -f compose.prod.yaml config --quiet
+
+  container-startup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sh scripts/ci_container_startup.sh
+        env:
+          MM_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}

@@ -13,11 +13,12 @@ import hashlib
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import cast
+from typing import Protocol, cast
 from uuid import UUID, uuid4
 
 from money_machine.agents.base import AgentContext, BaseAgent
 from money_machine.agents.contracts.product_strategy import (
+    ProductDraft,
     ProductStrategyInput,
     ProductStrategyResult,
     ScoredCandidate,
@@ -25,16 +26,32 @@ from money_machine.agents.contracts.product_strategy import (
 )
 from money_machine.domain.enums import AgentRunStatus
 from money_machine.domain.models._base import JsonObject
-from money_machine.domain.models.common import ContractError, EvidenceReference
+from money_machine.domain.models.common import ContractError, EffectReference, EvidenceReference
 from money_machine.domain.models.jobs import AgentResult
 from money_machine.domain.models.product_spec import ColourToken, Hub, ProductSpec
 from money_machine.domain.models.research import CandidateProfile
+from money_machine.integrations.llm.interface import LLMCallMetadata
+
+
+class StrategyInference(Protocol):
+    effect: EffectReference | None
+    metadata: LLMCallMetadata | None
+
+    async def generate(self, context: AgentContext, primary: CandidateProfile) -> ProductDraft: ...
 
 
 class A05ProductStrategy(BaseAgent):
     """Low-Ticket scorer and ProductSpec generator."""
 
     agent_id = "A05"
+
+    def __init__(self, inference: StrategyInference | None = None) -> None:
+        self.inference = inference
+
+    def _effects(self) -> tuple[EffectReference, ...]:
+        if self.inference is not None and self.inference.effect is not None:
+            return (self.inference.effect,)
+        return ()
 
     async def execute(self, context: AgentContext) -> AgentResult:
         """Score candidates and generate ProductSpec for qualified primary."""
@@ -68,6 +85,9 @@ class A05ProductStrategy(BaseAgent):
                     context.agent_run_id,
                     strategy_input.research_run_id,
                 )
+                if self.inference is not None:
+                    draft = await self.inference.generate(context, primary.candidate)
+                    product_spec = draft.apply(product_spec)
 
             # Collect evidence
             evidence = self._collect_evidence(scored, strategy_input)
@@ -100,19 +120,22 @@ class A05ProductStrategy(BaseAgent):
                 prompt_sha256=context.prompt_sha256,
                 status=AgentRunStatus.SUCCESS,
                 output=cast(JsonObject, result.model_dump(mode="json")),
+                effects=self._effects(),
                 evidence=evidence,
             )
 
-        except Exception as e:
-            # Log the full exception for debugging
-            import traceback
-
-            print(f"PRODUCT_STRATEGY_FAILED: {e}")
-            print(f"Traceback: {traceback.format_exc()}")
-
+        except Exception:
+            effects = self._effects()
+            status = AgentRunStatus.FAILURE
+            if self.inference is not None:
+                status = (
+                    AgentRunStatus.UNCERTAIN_EXTERNAL_EFFECT
+                    if effects and effects[0].effect_state == "UNKNOWN"
+                    else AgentRunStatus.BLOCKED
+                )
             error = ContractError(
                 code="PRODUCT_STRATEGY_FAILED",
-                message=str(e),
+                message="Product strategy could not be completed",
                 retryable=False,
             )
 
@@ -123,7 +146,7 @@ class A05ProductStrategy(BaseAgent):
                 "agent_definition_version": context.definition.contract_version,
                 "prompt_reference": context.prompt_reference,
                 "prompt_sha256": context.prompt_sha256,
-                "status": "FAILURE",
+                "status": status.value,
                 "job_id": str(context.job.job_id),
                 "workflow_id": str(context.job.input.get("workflow_id", uuid4())),
                 "research_run_id": str(context.job.input.get("research_run_id", uuid4())),
@@ -138,7 +161,8 @@ class A05ProductStrategy(BaseAgent):
                 agent_definition_version=context.definition.contract_version,
                 prompt_reference=context.prompt_reference,
                 prompt_sha256=context.prompt_sha256,
-                status=AgentRunStatus.FAILURE,
+                status=status,
+                effects=effects,
                 output=cast(JsonObject, error_output),
                 error=error,
             )

@@ -1,5 +1,9 @@
 # Next Session
 
+## 2026-12-12 — Isolated staging checkpoint
+
+Continue from the reviewed staging branch based on `1ee9f1f`. See [test evidence](TEST_EVIDENCE.md) for the synthetic browser, API, database and trace checks. Revision 65 remains open with twelve unverified Session 07 keys and no commissioned agents. Keep the historical Notification create on hold. The older workspace references below describe historical evidence only.
+
 ## 2026-10-22 — Current cloud QA continuation checkpoint
 
 Canonical coding workspace: /workspace/money-machine, baseline

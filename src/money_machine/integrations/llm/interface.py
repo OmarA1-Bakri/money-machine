@@ -19,6 +19,8 @@ class LLMCallMetadata(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True)
 
     model_name: str = Field(description="Model identifier used for this call")
+    response_id: str | None = None
+    request_id: str | None = None
     prompt_version: str | None = Field(
         default=None, description="Optional prompt version identifier"
     )

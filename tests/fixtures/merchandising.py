@@ -42,8 +42,23 @@ def variant_colour(name: str) -> str:
     return "#" + hashlib.sha256(name.encode()).hexdigest()[:6].upper()
 
 
+def variant_secret_link(name: str) -> str:
+    """One distinct verified fixture page per built variant."""
+    return f"{SECRET_LINK}/" + hashlib.sha256(name.encode()).hexdigest()[:12]
+
+
+def distinct_variant_links(
+    spec: ProductSpec | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """One distinct fixture target per built variant, in build order."""
+    product = create_fixture_product_spec() if spec is None else spec
+    return tuple((name, variant_secret_link(name)) for name in product.colour_variants)
+
+
 def consistent_request(
     spec: ProductSpec | None = None,
+    *,
+    variant_links: tuple[tuple[str, str], ...] | None = None,
 ) -> MerchandisingInput:
     """A request whose facts match the built spec, hubs, variants, and price."""
     product = create_fixture_product_spec() if spec is None else spec
@@ -57,6 +72,16 @@ def consistent_request(
         name="Starter checklist",
         community="Planning circle",
     )
+    links = (
+        tuple(
+            (name, SECRET_LINK if index == 0 else variant_secret_link(name))
+            for index, name in enumerate(product.colour_variants)
+        )
+        if variant_links is None
+        else variant_links
+    )
+    if tuple(name for name, _link in links) != product.colour_variants:
+        raise ValueError("variant links must follow the built variant order")
     values: dict[FactKey, str] = {
         "page_count": str(PAGE_COUNT),
         "hubs": "|".join(product.hubs),
@@ -73,7 +98,7 @@ def consistent_request(
         "free_gift": encode_free_gift(gift),
         "dashboard_outputs": encode_dashboard(dashboard),
         "supported_devices": "|".join(DEVICES),
-        "secret_links": SECRET_LINK,
+        "secret_links": links[0][1],
     }
     facts = tuple(
         ProductFact(
@@ -91,7 +116,8 @@ def consistent_request(
         hubs=product.hubs,
         page_count=PAGE_COUNT,
         variants=tuple(
-            BuiltVariant(name=name, colour=variant_colour(name)) for name in product.colour_variants
+            BuiltVariant(name=name, colour=variant_colour(name), secret_link=link)
+            for name, link in links
         ),
         notification_dashboard=dashboard,
         shop_name=SHOP_NAME,

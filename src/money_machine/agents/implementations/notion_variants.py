@@ -246,6 +246,17 @@ def load_variant_checkpoint(
     return _load_checkpoint(path)
 
 
+async def verify_variants(
+    spec: ProductSpec, probe: FixtureNotionAdapter, checkpoint_path: Path
+) -> ProductBuildCheckpoint:
+    """Verify completed variants using a read-only fixture restoration."""
+    stored, created = _load_checkpoint(checkpoint_path)
+    require_same_spec(stored, spec)
+    _bind_earlier_phases(probe, stored, spec, created)
+    await _require_saved(probe, stored, spec)
+    return stored
+
+
 def _write_checkpoint(
     path: Path,
     checkpoint: ProductBuildCheckpoint,

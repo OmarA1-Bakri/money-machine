@@ -410,3 +410,15 @@ def test_real_a02_prompt_loads(repository_root: Path) -> None:
     assert content == real_content
     assert "## Purpose" in content
     assert "Account & Integration" in content
+
+
+def test_real_a05_prompt_loads(repository_root: Path) -> None:
+    """The canonical A05 asset must pass runtime prompt validation."""
+    path = repository_root / "prompts/agents/A05/v1.md"
+    assert path.is_file(), f"Missing canonical A05 runtime prompt: {path}"
+    payload = path.read_bytes()
+
+    content = PromptStore(repository_root).load("A05", "v1", sha256(payload).hexdigest())
+
+    assert content == payload.decode("utf-8")
+    assert "`ProductDraft`" in content

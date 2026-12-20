@@ -5,6 +5,7 @@ import os
 import subprocess
 from dataclasses import replace
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -43,8 +44,10 @@ async def test_fixture_command_writes_verified_bundle(tmp_path: Path, test_datab
     from money_machine.persistence.tables import (
         AgentRun,
         Artifact,
+        Event,
         Job,
         ListingVersionArtifact,
+        NotionBuild,
         WorkflowRun,
     )
 
@@ -60,6 +63,33 @@ async def test_fixture_command_writes_verified_bundle(tmp_path: Path, test_datab
             ).one()
             assert workflow.completed_at is not None
             assert workflow.product_state == "DISCOVERED"
+            parent = (
+                await connection.execute(
+                    select(Job.id, AgentRun.id)
+                    .join(AgentRun, AgentRun.job_id == Job.id)
+                    .where(Job.workflow_id == ids["workflow_id"], Job.job_type == "ProductBuildJob")
+                )
+            ).one()
+            build = (
+                await connection.execute(
+                    select(NotionBuild.job_id, NotionBuild.agent_run_id).where(
+                        NotionBuild.product_id == ids["product_id"]
+                    )
+                )
+            ).one()
+            assert build == (parent[0], None)
+            handoff = (
+                await connection.execute(
+                    select(
+                        Event.aggregate_type, Event.aggregate_id, Event.agent_run_id, Event.payload
+                    ).where(Event.job_id == parent[0], Event.event_name == "BUILD_COMPLETED")
+                )
+            ).one()
+            assert handoff.aggregate_type == "products"
+            assert handoff.aggregate_id == UUID(ids["product_id"])
+            assert handoff.agent_run_id is None
+            assert handoff.payload["mode"] == "fixture"
+            assert handoff.payload["run_id"] == ids["run_id"]
             draft_jobs = (
                 (
                     await connection.execute(
@@ -119,6 +149,54 @@ async def test_fixture_command_writes_verified_bundle(tmp_path: Path, test_datab
                 output["execution_kind"] == "deterministic_fixture_library" for output in outputs
             )
             assert all(output["prompt_used"] is False for output in outputs)
+            from sqlalchemy import update
+
+            from money_machine.persistence.tables import ProductSpec
+
+            strategy_output, strategy_run_id = (
+                await connection.execute(
+                    select(AgentRun.output, AgentRun.id)
+                    .join(Job, AgentRun.job_id == Job.id)
+                    .where(
+                        Job.workflow_id == ids["workflow_id"],
+                        Job.job_type == "ProductStrategyJob",
+                    )
+                )
+            ).one()
+            spec_id, spec_payload = (
+                await connection.execute(
+                    select(ProductSpec.id, ProductSpec.build_spec).where(
+                        ProductSpec.product_id == ids["product_id"],
+                        ProductSpec.version == 1,
+                    )
+                )
+            ).one()
+            assert strategy_output["product_spec"] == spec_payload
+            assert strategy_output["product_spec"]["spec_id"] == str(spec_id)
+            assert strategy_output["product_spec"]["product_id"] == ids["product_id"]
+            assert strategy_output["workflow_id"] == ids["workflow_id"]
+            assert strategy_output["agent_run_id"] == str(strategy_run_id)
+            assert strategy_output["execution_kind"] == "deterministic_fixture_library"
+            assert strategy_output["prompt_used"] is False
+            assert UUID(strategy_output["raw_product_spec_identity"]["spec_id"]) != spec_id
+
+            tampered = json.loads(json.dumps(strategy_output))
+            tampered["product_spec"]["workflow_id"] = str(uuid4())
+            async with engine.begin() as writer:
+                await writer.execute(
+                    update(AgentRun).where(AgentRun.id == strategy_run_id).values(output=tampered)
+                )
+            refused_tamper = subprocess.run(
+                ["bash", "scripts/e2e.sh", "--fixture"], env=env, capture_output=True, text=True
+            )
+            assert refused_tamper.returncode != 0
+            assert "strategy output disagrees" in refused_tamper.stderr
+            async with engine.begin() as writer:
+                await writer.execute(
+                    update(AgentRun)
+                    .where(AgentRun.id == strategy_run_id)
+                    .values(output=strategy_output)
+                )
     finally:
         await engine.dispose()
     bundle = tmp_path / "test-fixture-bundle" / "e2e"
@@ -131,6 +209,18 @@ async def test_fixture_command_writes_verified_bundle(tmp_path: Path, test_datab
         value = (bundle / row["relative_path"]).read_bytes()
         assert len(value) == row["byte_size"] > 0
         assert hashlib.sha256(value).hexdigest() == row["sha256"]
+
+    snapshot_path = bundle / "product-spec.json"
+    snapshot_before = snapshot_path.read_bytes()
+    snapshot_payload = json.loads(snapshot_before)
+    snapshot_payload["evidence"][0]["sha256"] = "b" * 64
+    snapshot_path.write_text(json.dumps(snapshot_payload))
+    refused_snapshot = subprocess.run(
+        ["bash", "scripts/e2e.sh", "--fixture"], env=env, capture_output=True, text=True
+    )
+    assert refused_snapshot.returncode != 0
+    assert "fixture spec snapshot disagrees with the saved build spec" in refused_snapshot.stderr
+    snapshot_path.write_bytes(snapshot_before)
 
     before = (bundle / "receipts.jsonl").read_bytes()
     receipts_hash = hashlib.sha256(before).hexdigest()

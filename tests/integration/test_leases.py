@@ -8,13 +8,19 @@ worker IDs and job IDs (no random UUIDs).
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from money_machine.domain.enums import JobStatus
+from money_machine.domain.enums import JobStatus, RetryClass, SideEffectClass
+from money_machine.orchestration.idempotency import (
+    get_latest_effect_attempt,
+    record_effect_attempt,
+    reserve_idempotency_key,
+)
 from money_machine.orchestration.leases import (
     LeaseExpiredError,
     LeaseNotHeldError,
@@ -24,8 +30,16 @@ from money_machine.orchestration.leases import (
     reclaim_expired_leases,
     release_lease,
 )
-from money_machine.persistence.tables import Job
+from money_machine.orchestration.scheduler import detect_stalled_jobs
+from money_machine.persistence.tables import Job, WorkflowRun
 from tests.integration.factories import NOW, make_job, make_shop, make_workflow
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
+
+class Sweep(Protocol):
+    def __call__(self, session: AsyncSession, *, now: datetime) -> Awaitable[tuple[Job, ...]]: ...
 
 
 def deterministic_job_id(index: int) -> UUID:
@@ -33,6 +47,170 @@ def deterministic_job_id(index: int) -> UUID:
     # Use the index to create a predictable UUID
     hex_str = f"{index:032x}"
     return UUID(hex_str)
+
+
+@pytest.mark.parametrize("operation", ["heartbeat", "release"])
+@pytest.mark.parametrize("stale", [False, True])
+async def test_lease_mutation_fences_expiry(
+    session_factory: async_sessionmaker[AsyncSession], operation: str, stale: bool
+) -> None:
+    worker = deterministic_worker_id(0)
+    initial_expiry = NOW + timedelta(minutes=5)
+    async with session_factory.begin() as session:
+        workflow = await make_workflow(session, await make_shop(session))
+        job = await make_job(session, workflow)
+        job_id = job.id
+        assert (
+            await claim_ready_job(
+                session, worker_id=worker, now=NOW, lease_duration=timedelta(minutes=5)
+            )
+            is job
+        )
+
+    async with session_factory.begin() as session:
+        cached = await session.get(Job, job_id)
+        assert cached is not None
+        assert cached.lease_expires_at == initial_expiry
+        expiry = initial_expiry
+        if stale:
+            expiry -= timedelta(minutes=1)
+            async with session_factory.begin() as writer:
+                current = await writer.get(Job, job_id)
+                assert current is not None
+                current.lease_expires_at = expiry
+            assert cached.lease_expires_at == initial_expiry
+
+        before_expiry = expiry - timedelta(microseconds=1)
+        if operation == "heartbeat":
+            with pytest.raises(LeaseExpiredError):
+                await heartbeat(
+                    session,
+                    job_id=job_id,
+                    worker_id=worker,
+                    now=expiry,
+                    lease_extension=timedelta(minutes=5),
+                )
+            assert cached.heartbeat_at == NOW
+            assert cached.lease_expires_at == expiry
+            await heartbeat(session, job_id=job_id, worker_id=worker, now=before_expiry)
+        else:
+            with pytest.raises(LeaseExpiredError):
+                await release_lease(
+                    session,
+                    job_id=job_id,
+                    worker_id=worker,
+                    now=expiry,
+                    final_status=JobStatus.SUCCEEDED,
+                )
+            assert cached.status == JobStatus.RUNNING.value
+            assert cached.lease_owner == worker
+            await release_lease(
+                session,
+                job_id=job_id,
+                worker_id=worker,
+                now=before_expiry,
+                final_status=JobStatus.SUCCEEDED,
+            )
+
+    async with session_factory() as session:
+        persisted = await session.get(Job, job_id)
+        assert persisted is not None
+        if operation == "heartbeat":
+            assert persisted.heartbeat_at == before_expiry
+            assert persisted.lease_expires_at == expiry
+        else:
+            assert persisted.status == JobStatus.SUCCEEDED.value
+            assert persisted.lease_owner is None
+            assert persisted.lease_expires_at is None
+
+
+@pytest.mark.parametrize("sweep", [reclaim_expired_leases, detect_stalled_jobs])
+async def test_mixed_sweep_caps_attempts_and_preserves_unknown(
+    session_factory: async_sessionmaker[AsyncSession], sweep: Sweep
+) -> None:
+    expiry_sweep = sweep is reclaim_expired_leases
+    started_at = NOW - timedelta(minutes=10)
+    lease_expires_at = NOW if expiry_sweep else NOW + timedelta(minutes=1)
+    expected: dict[UUID, tuple[JobStatus, int]] = {}
+
+    async with session_factory.begin() as session:
+        workflow = await make_workflow(session, await make_shop(session))
+        external = await make_reclaim_job(
+            session,
+            workflow,
+            job_id=deterministic_job_id(204),
+            idempotency_key="ETSY_DRAFT:mixed-unknown",
+            status=JobStatus.RUNNING.value,
+            attempt=3,
+        )
+        for retry_class in RetryClass:
+            if retry_class is RetryClass.RECONCILE_FIRST:
+                job = external
+                status = JobStatus.UNCERTAIN_EXTERNAL_EFFECT
+            else:
+                job = await make_job(
+                    session,
+                    workflow,
+                    status=JobStatus.RUNNING.value,
+                    retry_class=retry_class.value,
+                    attempt=3,
+                )
+                status = (
+                    JobStatus.TERMINAL_FAILURE
+                    if expiry_sweep and retry_class is not RetryClass.MANUAL_RESUME
+                    else JobStatus.FAILED
+                )
+            job.lease_owner = "worker-0"
+            job.lease_expires_at = lease_expires_at
+            job.heartbeat_at = started_at
+            expected[job.id] = (status, 3)
+
+        safe = await make_job(session, workflow, status=JobStatus.RUNNING.value, attempt=1)
+        safe.lease_owner = "worker-0"
+        safe.lease_expires_at = lease_expires_at
+        safe.heartbeat_at = started_at
+        expected[safe.id] = (JobStatus.READY if expiry_sweep else JobStatus.FAILED, 2)
+
+        key = external.idempotency_key
+        operation = "etsy.create_draft"
+        await reserve_idempotency_key(
+            session,
+            idempotency_key=key,
+            job_id=external.id,
+            operation=operation,
+            side_effect_class=SideEffectClass.EXTERNAL_WRITE,
+            now=started_at,
+        )
+        await record_effect_attempt(
+            session,
+            idempotency_key=key,
+            job_id=external.id,
+            agent_run_id=None,
+            provider="etsy",
+            operation=operation,
+            effect_state="UNKNOWN",
+            provider_object_id=None,
+            reconciliation_attempt=0,
+            now=started_at,
+        )
+
+    async with session_factory.begin() as session:
+        assert {job.id for job in await sweep(session, now=NOW)} == expected.keys()
+
+    async with session_factory.begin() as session:
+        assert await sweep(session, now=NOW) == ()
+        for job_id, (status, attempt) in expected.items():
+            persisted = await session.get(Job, job_id)
+            assert persisted is not None
+            assert (persisted.status, persisted.attempt) == (status.value, attempt)
+            assert persisted.lease_owner is None
+            assert persisted.lease_expires_at is None
+            assert persisted.heartbeat_at is None
+        effect = await get_latest_effect_attempt(session, idempotency_key=key)
+        assert effect is not None
+        assert effect.effect_state == "UNKNOWN"
+        assert effect.reconciliation_attempt == 0
+        assert effect.observed_at == started_at
 
 
 async def test_single_worker_claims_ready_job(session: AsyncSession) -> None:
@@ -916,3 +1094,363 @@ async def test_heartbeat_raises_lease_not_held_error(
                 worker_id=worker_2,  # Different worker
                 now=NOW + timedelta(seconds=30),
             )
+
+
+async def make_reclaim_job(
+    session: AsyncSession,
+    workflow: WorkflowRun,
+    *,
+    job_id: UUID,
+    idempotency_key: str,
+    retry_class: str = RetryClass.RECONCILE_FIRST.value,
+    status: str = JobStatus.READY.value,
+    attempt: int = 0,
+    max_attempts: int = 3,
+) -> Job:
+    """Insert one external-write job with an explicit retry contract."""
+    job = Job(
+        id=job_id,
+        workflow_id=workflow.id,
+        job_type="DraftListingJob",
+        object_type="EtsyListing",
+        object_id=workflow.id,
+        owner_agent_id="A01",
+        status=status,
+        input={},
+        success_contract={},
+        scheduled_at=NOW,
+        attempt=attempt,
+        max_attempts=max_attempts,
+        idempotency_key=idempotency_key,
+        side_effect_class=SideEffectClass.EXTERNAL_WRITE.value,
+        retry_class=retry_class,
+        allowed_mode="simulation",
+        version=1,
+    )
+    session.add(job)
+    await session.flush()
+    return job
+
+
+async def test_reclaim_expired_reconcile_first_requires_reconciliation(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """An expired RECONCILE_FIRST lease is isolated in the legal uncertain state.
+
+    The external write may have reached the provider before the worker died, so the
+    reaper must not put the job back on READY. Committed readback at the exact expiry
+    boundary proves the lease clear and the single attempt count survive, and a
+    repeated sweep must neither reclaim nor double-count the same row.
+    """
+    job_id = deterministic_job_id(200)
+    idempotency_key = "ETSY_PUBLISH:reclaim-reconcile-first"
+    async with session_factory() as setup:
+        shop = await make_shop(setup)
+        workflow = await make_workflow(setup, shop)
+        await make_reclaim_job(setup, workflow, job_id=job_id, idempotency_key=idempotency_key)
+        await setup.commit()
+
+    lease_duration = timedelta(minutes=5)
+    async with session_factory() as claimer:
+        claimed = await claim_ready_job(
+            claimer,
+            worker_id=deterministic_worker_id(0),
+            now=NOW,
+            lease_duration=lease_duration,
+        )
+        assert claimed is not None and claimed.id == job_id
+        await claimer.commit()
+
+    expired_at = NOW + lease_duration  # exact boundary; reclaim predicate is inclusive
+    async with session_factory() as reaper:
+        (reclaimed,) = await reclaim_expired_leases(reaper, now=expired_at, limit=50)
+        assert reclaimed.id == job_id
+        assert reclaimed.status == JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value
+        assert reclaimed.attempt == 1
+        await reaper.commit()
+
+    async with session_factory() as reader:
+        job = await reader.get(Job, job_id)
+        assert job is not None
+        assert job.status == JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value
+        assert job.attempt == 1
+        assert job.lease_owner is None
+        assert job.lease_expires_at is None
+        assert job.heartbeat_at is None
+        assert (
+            await claim_ready_job(
+                reader,
+                worker_id=deterministic_worker_id(1),
+                now=expired_at,
+                lease_duration=lease_duration,
+            )
+            is None
+        )
+
+    async with session_factory() as sweeper:
+        assert await reclaim_expired_leases(sweeper, now=expired_at, limit=50) == ()
+        await sweeper.commit()
+
+    async with session_factory() as reader:
+        job = await reader.get(Job, job_id)
+        assert job is not None
+        assert job.status == JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value
+        assert job.attempt == 1
+        assert job.lease_owner is None
+
+
+async def test_reclaim_reconcile_first_ignores_stale_resolution(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A stale ABSENT reconciliation from an earlier attempt cannot authorize a retry.
+
+    The job is isolated in UNCERTAIN_EXTERNAL_EFFECT after expiry, so the retry path
+    refuses before any new provider read. Only a fresh reconciliation row resolves the
+    job to FAILED, after which the existing resolved retry path is unchanged.
+    """
+    from money_machine.orchestration.engine import InvalidRetryError, retry_failed_job
+    from money_machine.orchestration.idempotency import (
+        get_latest_effect_attempt,
+        record_effect_attempt,
+        reserve_idempotency_key,
+    )
+    from money_machine.orchestration.reconciliation import (
+        EffectState,
+        apply_reconciliation_result,
+        reconcile_uncertain_effect,
+    )
+    from tests.fakes.fake_reconciler import FakeReconciler
+
+    job_id = deterministic_job_id(201)
+    idempotency_key = "ETSY_PUBLISH:stale-resolution"
+    async with session_factory() as setup:
+        shop = await make_shop(setup)
+        workflow = await make_workflow(setup, shop)
+        await make_reclaim_job(setup, workflow, job_id=job_id, idempotency_key=idempotency_key)
+        await reserve_idempotency_key(
+            setup,
+            idempotency_key=idempotency_key,
+            job_id=job_id,
+            operation="etsy.create_draft",
+            side_effect_class=SideEffectClass.EXTERNAL_WRITE,
+            now=NOW,
+        )
+        await record_effect_attempt(
+            setup,
+            idempotency_key=idempotency_key,
+            job_id=job_id,
+            agent_run_id=None,
+            provider="etsy",
+            operation="etsy.create_draft",
+            effect_state=EffectState.ABSENT.value,
+            provider_object_id=None,
+            reconciliation_attempt=0,
+            now=NOW,
+        )
+        await setup.commit()
+
+    lease_duration = timedelta(minutes=5)
+    async with session_factory() as claimer:
+        claimed = await claim_ready_job(
+            claimer,
+            worker_id=deterministic_worker_id(0),
+            now=NOW,
+            lease_duration=lease_duration,
+        )
+        assert claimed is not None and claimed.id == job_id
+        await claimer.commit()
+
+    expired_at = NOW + lease_duration
+    async with session_factory() as reaper:
+        (reclaimed,) = await reclaim_expired_leases(reaper, now=expired_at, limit=50)
+        assert reclaimed.status == JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value
+        await reaper.commit()
+
+    async with session_factory() as reader:
+        stale = await get_latest_effect_attempt(reader, idempotency_key=idempotency_key)
+        assert stale is not None and stale.effect_state == EffectState.ABSENT.value
+
+    async with session_factory() as retry_session:
+        with pytest.raises(InvalidRetryError, match="not FAILED"):
+            await retry_failed_job(retry_session, job_id=job_id, now=expired_at)
+        await retry_session.rollback()
+
+    async with session_factory() as reconcile_session:
+        result = await reconcile_uncertain_effect(
+            reconcile_session,
+            job_id=job_id,
+            reconciler=FakeReconciler(effect_state=EffectState.ABSENT),
+            now=expired_at,
+        )
+        assert result.next_job_status == JobStatus.FAILED
+        assert result.reconciliation_attempt == 1
+        await apply_reconciliation_result(
+            reconcile_session, job_id=job_id, result=result, now=expired_at
+        )
+        await reconcile_session.commit()
+
+    async with session_factory() as retry_session:
+        retried = await retry_failed_job(
+            retry_session, job_id=job_id, now=expired_at + timedelta(seconds=1)
+        )
+        assert retried.status == JobStatus.READY.value
+        assert retried.scheduled_at is not None
+        assert retried.scheduled_at > expired_at
+        assert retried.attempt == 1
+        await retry_session.commit()
+
+    async with session_factory() as reader:
+        job = await reader.get(Job, job_id)
+        latest = await get_latest_effect_attempt(reader, idempotency_key=idempotency_key)
+        assert job is not None and job.status == JobStatus.READY.value
+        assert latest is not None
+        assert latest.reconciliation_attempt == 1
+        assert latest.effect_state == EffectState.ABSENT.value
+
+
+async def test_reclaim_reconcile_first_confirmed_resolves_without_retry(
+    session: AsyncSession,
+) -> None:
+    """A confirmed effect after expiry completes the job instead of re-running it."""
+    from money_machine.orchestration.idempotency import reserve_idempotency_key
+    from money_machine.orchestration.reconciliation import (
+        EffectState,
+        apply_reconciliation_result,
+        reconcile_uncertain_effect,
+    )
+    from tests.fakes.fake_reconciler import FakeReconciler
+
+    shop = await make_shop(session)
+    workflow = await make_workflow(session, shop)
+    job_id = deterministic_job_id(202)
+    idempotency_key = "ETSY_PUBLISH:confirmed-after-expiry"
+    job = await make_reclaim_job(session, workflow, job_id=job_id, idempotency_key=idempotency_key)
+    await reserve_idempotency_key(
+        session,
+        idempotency_key=idempotency_key,
+        job_id=job_id,
+        operation="etsy.create_draft",
+        side_effect_class=SideEffectClass.EXTERNAL_WRITE,
+        now=NOW,
+    )
+
+    lease_duration = timedelta(minutes=5)
+    claimed = await claim_ready_job(
+        session,
+        worker_id=deterministic_worker_id(0),
+        now=NOW,
+        lease_duration=lease_duration,
+    )
+    assert claimed is not None and claimed.id == job_id
+
+    expired_at = NOW + lease_duration
+    (reclaimed,) = await reclaim_expired_leases(session, now=expired_at, limit=50)
+    assert reclaimed.status == JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value
+    assert reclaimed.attempt == 1
+
+    result = await reconcile_uncertain_effect(
+        session,
+        job_id=job_id,
+        reconciler=FakeReconciler(
+            effect_state=EffectState.CONFIRMED, provider_object_id="provider-listing-1"
+        ),
+        now=expired_at,
+    )
+    assert result.next_job_status == JobStatus.SUCCEEDED
+    await apply_reconciliation_result(session, job_id=job_id, result=result, now=expired_at)
+
+    await session.refresh(job)
+    assert job.status == JobStatus.SUCCEEDED.value
+    assert job.attempt == 1
+    assert job.lease_owner is None
+    assert (
+        await claim_ready_job(
+            session,
+            worker_id=deterministic_worker_id(1),
+            now=expired_at,
+            lease_duration=lease_duration,
+        )
+        is None
+    )
+
+
+async def test_reclaim_reconcile_first_at_budget_cap_stays_uncertain(
+    session: AsyncSession,
+) -> None:
+    """Expiry at the attempt cap never exceeds the database budget constraint.
+
+    The job cannot execute again, but the provider outcome is still unknown, so it must
+    land in the uncertain state rather than READY, FAILED or an over-budget attempt.
+    """
+    from money_machine.orchestration.engine import InvalidRetryError, retry_failed_job
+
+    shop = await make_shop(session)
+    workflow = await make_workflow(session, shop)
+    job_id = deterministic_job_id(203)
+    job = await make_reclaim_job(
+        session,
+        workflow,
+        job_id=job_id,
+        idempotency_key="ETSY_PUBLISH:budget-cap",
+        status=JobStatus.RUNNING.value,
+        attempt=3,
+        max_attempts=3,
+    )
+    job.lease_owner = deterministic_worker_id(0)
+    job.lease_expires_at = NOW
+    job.heartbeat_at = NOW
+    await session.flush()
+
+    (reclaimed,) = await reclaim_expired_leases(session, now=NOW, limit=50)
+
+    assert reclaimed.id == job_id
+    assert reclaimed.status == JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value
+    assert reclaimed.attempt == 3
+    assert reclaimed.attempt <= reclaimed.max_attempts
+    assert reclaimed.lease_owner is None
+    assert reclaimed.lease_expires_at is None
+    assert reclaimed.heartbeat_at is None
+    assert (
+        await claim_ready_job(
+            session,
+            worker_id=deterministic_worker_id(1),
+            now=NOW,
+            lease_duration=timedelta(minutes=5),
+        )
+        is None
+    )
+    with pytest.raises(InvalidRetryError, match="not FAILED"):
+        await retry_failed_job(session, job_id=job_id, now=NOW)
+
+
+async def test_reclaim_idempotent_keeps_automatic_retry(session: AsyncSession) -> None:
+    """The unchanged IDEMPOTENT contract still returns the job to READY on expiry."""
+    shop = await make_shop(session)
+    workflow = await make_workflow(session, shop)
+    job_id = deterministic_job_id(204)
+    job = await make_reclaim_job(
+        session,
+        workflow,
+        job_id=job_id,
+        idempotency_key="ETSY_PUBLISH:idempotent-expiry",
+        retry_class=RetryClass.IDEMPOTENT.value,
+    )
+
+    lease_duration = timedelta(minutes=5)
+    claimed = await claim_ready_job(
+        session,
+        worker_id=deterministic_worker_id(0),
+        now=NOW,
+        lease_duration=lease_duration,
+    )
+    assert claimed is not None and claimed.id == job_id
+
+    (reclaimed,) = await reclaim_expired_leases(session, now=NOW + lease_duration, limit=50)
+
+    assert reclaimed.status == JobStatus.READY.value
+    assert reclaimed.attempt == 1
+    assert reclaimed.lease_owner is None
+    assert reclaimed.lease_expires_at is None
+    assert reclaimed.heartbeat_at is None
+    await session.refresh(job)
+    assert job.status == JobStatus.READY.value

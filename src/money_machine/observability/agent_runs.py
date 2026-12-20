@@ -4,23 +4,29 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
 
-from money_machine.domain.enums import AgentRunStatus
+from money_machine.config.settings import AgentCommissioningState
+from money_machine.domain.enums import AgentRunStatus, AutonomyMode
 from money_machine.domain.models.common import ContractError
 from money_machine.integrations.posthog.client import PostHogClient
 from money_machine.observability.correlation import CorrelationContext
 from money_machine.observability.logging import StructuredLogSink, emit_structured_log
 from money_machine.observability.telemetry import emit_agent_run_completed, emit_agent_run_started
-from money_machine.persistence.tables import AgentRun, AgentToolCall, Job
+from money_machine.persistence.tables import A07RunExecutionContext, AgentRun, AgentToolCall, Job
+from money_machine.persistence.tables import AgentDefinition as AgentDefinitionRow
 from money_machine.persistence.unit_of_work import UnitOfWork
+
+if TYPE_CHECKING:
+    from money_machine.agents.base import AgentDefinition
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,13 +140,30 @@ class AgentRunObserver:
         return context
 
     async def persist_started_run(
-        self, context: AgentRunObservationContext, *, lease_owner: str
+        self,
+        context: AgentRunObservationContext,
+        *,
+        lease_owner: str,
+        registry_definition: AgentDefinition | None = None,
+        production: bool = False,
     ) -> AgentRun:
-        """Stage a real active run; the owning UoW MUST commit before execution.
+        """Stage a real active run and stamp its observed start; the UoW MUST commit.
 
         Lock the existing job to serialize starts. An interrupted active run is
         never automatically replaced, resumed or declared failed by this method.
+
+        ``context.started_at`` is replaced with the UTC start observed after the job and
+        definition locks, so a logical ``run_at`` cannot backdate the durable record.
+        ``production`` is only the requested mode: whether commissioning checks were
+        applied is derived here by executing the real gate, never supplied by the caller.
+        A failing gate raises before any run row is staged. A production A07 start without
+        a registry definition is refused because the gate could not run and no execution
+        evidence could be stamped.
         """
+        if production and context.correlation.agent_id == "A07" and registry_definition is None:
+            raise ValueError(
+                "production A07 start requires a registry definition for execution evidence"
+            )
         session = self.uow.session
         await self.uow.flush()
         job = await session.scalar(
@@ -166,6 +189,29 @@ class AgentRunObserver:
             raise ValueError("job already has an unresolved active run")
         if context.run_number != max((run.run_number for run in existing), default=0) + 1:
             raise ValueError("active run number is stale")
+        execution_context = None
+        if job.owner_agent_id == "A07" and registry_definition is not None:
+            database_definition = await session.get(
+                AgentDefinitionRow,
+                context.agent_definition_id,
+                populate_existing=True,
+                with_for_update={"read": True},
+            )
+            if (
+                database_definition is None
+                or database_definition.agent_id != registry_definition.agent_id
+                or database_definition.contract_version != registry_definition.contract_version
+            ):
+                raise ValueError("active run requires matching database and registry definitions")
+            commissioning_checks_applied = _commissioning_checks_applied(
+                registry_definition, production=production
+            )
+            context.started_at = datetime.now(UTC)
+            execution_context = _a07_execution_context(
+                job, database_definition, registry_definition, commissioning_checks_applied
+            ).model_dump(mode="json")
+        else:
+            context.started_at = datetime.now(UTC)
         run = AgentRun(
             id=context.run_id,
             job_id=job.id,
@@ -178,6 +224,7 @@ class AgentRunObserver:
             run_number=context.run_number,
             job_attempt=job.attempt,
             lease_owner=lease_owner,
+            execution_context=execution_context,
             model=context.model,
             input_hash=context.input_hash,
             status="RUNNING",
@@ -305,6 +352,54 @@ class AgentRunObserver:
                 tool_call_count=len(tool_calls),
             )
         return run
+
+
+def _commissioning_checks_applied(
+    registry_definition: AgentDefinition, *, production: bool
+) -> bool:
+    """Run the real production gate at this durable start and return its outcome.
+
+    The caller supplies only the requested mode. Imported locally because
+    ``money_machine.agents`` imports this observer module at package import time, so a
+    module-level import of the gate would be circular.
+    """
+    if not production:
+        return False
+    from money_machine.agents.base import assert_production_executable
+
+    assert_production_executable(registry_definition)
+    return True
+
+
+def _a07_execution_context(
+    job: Job,
+    database_definition: AgentDefinitionRow,
+    registry_definition: AgentDefinition,
+    commissioning_checks_applied: bool,
+) -> A07RunExecutionContext:
+    """Snapshot the commission facts resolved under the start locks."""
+
+    def evidence_digest(evidence: Sequence[object]) -> str | None:
+        if not evidence:
+            return None
+        encoded = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    registry_state = registry_definition.commissioning_state
+    database_state = AgentCommissioningState(database_definition.commissioning_state)
+    registry_digest = evidence_digest(registry_definition.commissioning_evidence)
+    database_digest = evidence_digest(database_definition.commissioning_evidence)
+    return A07RunExecutionContext(
+        version=1,
+        registry_commissioning_state=registry_state,
+        database_commissioning_state=database_state,
+        registry_commissioning_evidence_sha256=registry_digest,
+        database_commissioning_evidence_sha256=database_digest,
+        commissioning_agrees=registry_state == database_state
+        and registry_digest == database_digest,
+        commissioning_checks_applied=commissioning_checks_applied,
+        allowed_mode_ceiling=AutonomyMode(job.allowed_mode),
+    )
 
 
 def _hash_payload(payload: dict[str, Any]) -> str:

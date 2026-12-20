@@ -1,19 +1,4 @@
-"""Uncertain-effect reconciliation primitives using effect_attempts and idempotency_records.
-
-Session 03 wave 3: library primitives with deterministic tests. Worker and scheduler remain
-fail-closed (exit 78); commissioning is Session 04.
-
-These helpers implement the reconciliation workflow from the Session 02 addendum (addendum
-point 3): when a job reaches UNCERTAIN_EXTERNAL_EFFECT, reconcile by:
-1. Reading idempotency_records to get the idempotency_key
-2. Querying the latest effect_attempts row to get current reconciliation_attempt
-3. Performing an EXTERNAL_READ of the provider to determine effect_state
-4. Inserting a new effect_attempts row with updated state and incremented counter
-5. Moving the job to SUCCEEDED (CONFIRMED), FAILED (ABSENT), or BLOCKED (UNKNOWN, budget exhausted)
-
-Never mutate receipts (append-only). Never repeat the mutation. Reconciliation is always
-an EXTERNAL_READ that queries provider state by idempotency_key.
-"""
+"""Read and apply durable observations for generic uncertain external effects."""
 
 from __future__ import annotations
 
@@ -21,15 +6,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
+from uuid import uuid5
 
-from money_machine.domain.enums import JobStatus
-from money_machine.orchestration.idempotency import (
-    get_idempotency_record,
-    get_latest_effect_attempt,
-    record_effect_attempt,
-)
+from sqlalchemy import select
+
+from money_machine.application.etsy_attachments import JOB_TYPE as ETSY_ATTACHMENTS_JOB_TYPE
+from money_machine.domain.enums import AutonomyMode, JobStatus
+from money_machine.domain.services.publication_attribution import PUBLICATION_JOB_TYPE
 from money_machine.orchestration.transition_guard import require_job_transition
-from money_machine.persistence.tables import Job
+from money_machine.persistence.tables import EffectAttempt, IdempotencyRecord, Job
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -68,6 +53,9 @@ class ReconciliationResult:
 
     reason: str
     """Human-readable explanation of the reconciliation outcome."""
+
+    observation_id: UUID | None = None
+    max_reconciliation_attempts: int = 3
 
 
 class ReconciliationBudgetExhausted(Exception):
@@ -113,113 +101,61 @@ async def reconcile_uncertain_effect(
     max_reconciliation_attempts: int = 3,
     now: datetime | None = None,
 ) -> ReconciliationResult:
-    """Reconcile an uncertain external effect by querying the provider.
-
-    This implements the Session 02 addendum's reconciliation workflow:
-    1. Fetch the job and verify it's in UNCERTAIN_EXTERNAL_EFFECT
-    2. Fetch the idempotency_records row
-    3. Fetch the latest effect_attempts row to get current reconciliation count
-    4. Call the provider reconciler to query effect state
-    5. Insert a new effect_attempts row with the result
-    6. Determine the next job status
-
-    The job remains in UNCERTAIN_EXTERNAL_EFFECT until reconciliation succeeds or
-    the reconciliation budget is exhausted (which moves it to BLOCKED).
-
-    Args:
-        session: Active database session
-        job_id: The job to reconcile
-        reconciler: Provider-specific reconciler implementation
-        max_reconciliation_attempts: Maximum reconciliation queries (default 3)
-        now: Current timestamp (defaults to datetime.now(UTC))
-
-    Returns:
-        ReconciliationResult with effect_state, next_job_status, and reason
-
-    Raises:
-        ValueError: If the job is not in UNCERTAIN_EXTERNAL_EFFECT
-        ReconciliationBudgetExhausted: If reconciliation budget is exhausted
-    """
+    """Query the provider and persist the observation under the current job lock."""
+    job, reservation, latest = await _lock_uncertain_effect(session, job_id)
     if now is None:
         now = datetime.now(UTC)
+    if now < job.updated_at or (latest is not None and now < latest.observed_at):
+        raise ValueError(f"reconciliation time precedes the current effect for job {job_id}")
 
-    # Fetch the job
-    job = await session.get(Job, job_id)
-    if job is None:
-        raise ValueError(f"job {job_id} not found")
-
-    if job.status != JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value:
-        raise ValueError(f"job {job_id} is {job.status}, expected UNCERTAIN_EXTERNAL_EFFECT")
-
-    # Fetch the idempotency record
-    idempotency_record = await get_idempotency_record(session, idempotency_key=job.idempotency_key)
-    if idempotency_record is None:
-        raise ValueError(f"no idempotency record for job {job_id} key {job.idempotency_key!r}")
-
-    # Fetch the latest effect attempt
-    latest_attempt = await get_latest_effect_attempt(session, idempotency_key=job.idempotency_key)
-
-    # No effect_attempts row exists yet if None; this is the first reconciliation
-    current_reconciliation = 0 if latest_attempt is None else latest_attempt.reconciliation_attempt
-
-    # Check if budget is exhausted
-    next_reconciliation = current_reconciliation + 1
-    if next_reconciliation > max_reconciliation_attempts:
+    attempt = 1 if latest is None else latest.reconciliation_attempt + 1
+    if attempt > max_reconciliation_attempts:
         raise ReconciliationBudgetExhausted(
             f"job {job_id} reconciliation budget exhausted "
-            f"({next_reconciliation}/{max_reconciliation_attempts})"
+            f"({attempt}/{max_reconciliation_attempts})"
         )
 
-    # Query the provider to determine effect state
     effect_state, provider_object_id = await reconciler.query_effect_state(
         idempotency_key=job.idempotency_key,
-        operation=idempotency_record.operation,
+        operation=reservation.operation,
     )
+    if (effect_state == EffectState.CONFIRMED) != bool(provider_object_id) or (
+        effect_state != EffectState.CONFIRMED and provider_object_id is not None
+    ):
+        raise ValueError(f"provider object ID does not match {effect_state} for job {job_id}")
 
-    # Record the reconciliation attempt
-    await record_effect_attempt(
-        session,
+    observation = EffectAttempt(
+        id=_observation_id(job, reservation, attempt, max_reconciliation_attempts),
         idempotency_key=job.idempotency_key,
         job_id=job_id,
-        agent_run_id=None,  # Reconciliation is not an agent execution
-        provider=_extract_provider(idempotency_record.operation),
-        operation=idempotency_record.operation,
+        agent_run_id=None,
+        provider=reservation.operation.partition(".")[0],
+        operation=reservation.operation,
         effect_state=effect_state.value,
         provider_object_id=provider_object_id,
-        reconciliation_attempt=next_reconciliation,
-        now=now,
+        reconciliation_attempt=attempt,
+        observed_at=now,
+        recorded_at=now,
     )
+    session.add(observation)
+    await session.flush()
 
-    # Determine next job status based on effect state
-    match effect_state:
-        case EffectState.CONFIRMED:
-            # Effect succeeded; move to SUCCEEDED
-            next_status = JobStatus.SUCCEEDED
-            reason = f"reconciled as CONFIRMED (attempt {next_reconciliation})"
-
-        case EffectState.ABSENT:
-            # Effect did not happen; move to FAILED so retry policy can evaluate
-            next_status = JobStatus.FAILED
-            reason = f"reconciled as ABSENT (attempt {next_reconciliation})"
-
-        case EffectState.UNKNOWN:
-            # Still uncertain; check if budget exhausted
-            if next_reconciliation >= max_reconciliation_attempts:
-                # Budget exhausted; move to BLOCKED and open an incident
-                next_status = JobStatus.BLOCKED
-                reason = f"reconciliation budget exhausted after {next_reconciliation} attempts"
-            else:
-                # Budget remaining; stay in UNCERTAIN_EXTERNAL_EFFECT
-                # (caller will retry reconciliation)
-                next_status = JobStatus.UNCERTAIN_EXTERNAL_EFFECT
-                reason = f"still UNKNOWN after {next_reconciliation} attempts"
+    next_status = _next_status(effect_state, attempt, max_reconciliation_attempts)
+    if next_status == JobStatus.BLOCKED:
+        reason = f"reconciliation budget exhausted after {attempt} attempts"
+    elif effect_state == EffectState.UNKNOWN:
+        reason = f"still UNKNOWN after {attempt} attempts"
+    else:
+        reason = f"reconciled as {effect_state} (attempt {attempt})"
 
     return ReconciliationResult(
         effect_state=effect_state,
         next_job_status=next_status,
-        reconciliation_attempt=next_reconciliation,
+        reconciliation_attempt=attempt,
         provider_object_id=provider_object_id,
         reason=reason,
+        observation_id=observation.id,
+        max_reconciliation_attempts=max_reconciliation_attempts,
     )
 
 
@@ -230,58 +166,115 @@ async def apply_reconciliation_result(
     result: ReconciliationResult,
     now: datetime | None = None,
 ) -> None:
-    """Apply a reconciliation result to a job, transitioning it to the determined status.
-
-    This transitions the job from UNCERTAIN_EXTERNAL_EFFECT to:
-    - SUCCEEDED (effect confirmed)
-    - FAILED (effect absent, eligible for retry evaluation)
-    - BLOCKED (reconciliation budget exhausted, requires operator intervention)
-
-    Note: UNKNOWN with budget remaining keeps the job in UNCERTAIN_EXTERNAL_EFFECT.
-    This is a no-op (not a real transition) so we skip the transition guard.
-
-    Args:
-        session: Active database session
-        job_id: The job to update
-        result: The reconciliation result
-        now: Current timestamp (defaults to datetime.now(UTC))
-    """
+    """Transition a locked uncertain job using its latest durable provider observation."""
+    job, reservation, latest = await _lock_uncertain_effect(session, job_id)
     if now is None:
         now = datetime.now(UTC)
+    budget = result.max_reconciliation_attempts
+    if (
+        latest is None
+        or latest.id != result.observation_id
+        or latest.agent_run_id is not None
+        or not 0 < latest.reconciliation_attempt <= budget
+        or latest.id != _observation_id(job, reservation, latest.reconciliation_attempt, budget)
+        or not job.updated_at <= latest.observed_at <= now
+        or latest.effect_state != result.effect_state
+        or latest.provider_object_id != result.provider_object_id
+        or latest.reconciliation_attempt != result.reconciliation_attempt
+    ):
+        raise ValueError(
+            f"result does not match the current reconciliation observation for job {job_id}"
+        )
 
-    job = await session.get(Job, job_id)
-    if job is None:
-        raise ValueError(f"job {job_id} not found")
-
-    current_status = JobStatus(job.status)
-
-    # Reject illegal UNCERTAIN→UNCERTAIN self-transition
-    if current_status == result.next_job_status == JobStatus.UNCERTAIN_EXTERNAL_EFFECT:
-        # No-op: effect is still UNKNOWN and budget remains; stay in UNCERTAIN
-        # Don't transition; caller will retry reconciliation
+    current = JobStatus.UNCERTAIN_EXTERNAL_EFFECT
+    target = _next_status(EffectState(latest.effect_state), latest.reconciliation_attempt, budget)
+    if target != result.next_job_status:
+        raise ValueError(f"reconciliation result has an invalid target status for job {job_id}")
+    if target == current:
         return
 
-    # Validate the transition is legal
-    require_job_transition(current_status, result.next_job_status)
-
-    # Apply the transition
-    job.status = result.next_job_status.value
+    require_job_transition(current, target)
+    job.status = target.value
     job.updated_at = now
-
     await session.flush()
 
 
-def _extract_provider(operation: str) -> str:
-    """Extract the provider name from an operation string.
+def requires_publication_readback(job: Job) -> bool:
+    """Identify jobs settled exclusively through the canonical simulation readback."""
+    return (
+        job.job_type == PUBLICATION_JOB_TYPE and job.allowed_mode == AutonomyMode.SIMULATION.value
+    )
 
-    Operation format: {provider}.{action} (e.g., "etsy.create_draft", "notion.duplicate_page")
 
-    Args:
-        operation: The operation string
+def requires_inference_recovery(job: Job) -> bool:
+    """Identify A05 jobs whose effects require product recovery."""
+    return job.job_type == "ProductStrategyJob" and job.owner_agent_id == "A05"
 
-    Returns:
-        The provider name
-    """
-    if "." in operation:
-        return operation.split(".", 1)[0]
-    return operation
+
+async def lock_current_job(session: AsyncSession, job_id: UUID) -> Job | None:
+    """Lock the job and overwrite any older version cached by the session."""
+    return await session.scalar(
+        select(Job)
+        .where(Job.id == job_id)
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    )
+
+
+async def _lock_uncertain_effect(
+    session: AsyncSession, job_id: UUID
+) -> tuple[Job, IdempotencyRecord, EffectAttempt | None]:
+    job = await lock_current_job(session, job_id)
+    if job is None:
+        raise ValueError(f"job {job_id} not found")
+    if requires_publication_readback(job):
+        raise ValueError(f"job {job_id} requires canonical publication readback")
+    if requires_inference_recovery(job):
+        raise ValueError(f"job {job_id} requires A05 product recovery")
+    if job.job_type == ETSY_ATTACHMENTS_JOB_TYPE:
+        raise ValueError(f"job {job_id} requires dedicated Etsy attachment recovery")
+    if job.status != JobStatus.UNCERTAIN_EXTERNAL_EFFECT.value:
+        raise ValueError(f"job {job_id} is {job.status}, expected UNCERTAIN_EXTERNAL_EFFECT")
+
+    reservation = await session.scalar(
+        select(IdempotencyRecord)
+        .where(IdempotencyRecord.idempotency_key == job.idempotency_key)
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    )
+    if reservation is None or reservation.job_id != job_id:
+        raise ValueError(f"no idempotency record for job {job_id} key {job.idempotency_key!r}")
+
+    latest = await session.scalar(
+        select(EffectAttempt)
+        .where(EffectAttempt.idempotency_key == job.idempotency_key)
+        .order_by(EffectAttempt.reconciliation_attempt.desc())
+        .limit(1)
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    )
+    if latest is not None and (
+        latest.job_id != job_id or latest.operation != reservation.operation
+    ):
+        raise ValueError(f"effect attempt does not match the current reservation for job {job_id}")
+    return job, reservation, latest
+
+
+def _observation_id(job: Job, reservation: IdempotencyRecord, attempt: int, budget: int) -> UUID:
+    # Bind the persisted row to the uncertainty episode even if two episodes share a timestamp.
+    # Including the budget prevents a result from rewriting the decision for a durable UNKNOWN.
+    episode_time = job.updated_at.astimezone(UTC).isoformat()
+    return uuid5(
+        reservation.id,
+        f"reconciliation:{job.id}:{job.attempt}:{episode_time}:{attempt}:{budget}:{reservation.operation}",
+    )
+
+
+def _next_status(state: EffectState, attempt: int, budget: int) -> JobStatus:
+    if state == EffectState.CONFIRMED:
+        return JobStatus.SUCCEEDED
+    if state == EffectState.ABSENT:
+        return JobStatus.FAILED
+    if attempt >= budget:
+        return JobStatus.BLOCKED
+    return JobStatus.UNCERTAIN_EXTERNAL_EFFECT

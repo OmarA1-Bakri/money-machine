@@ -16,10 +16,13 @@ from money_machine.domain.enums import DecisionType
 from money_machine.domain.events import EventName
 from money_machine.domain.models.portfolio import PortfolioDecision
 from money_machine.orchestration.successor_factory import SuccessorFactory
+from money_machine.orchestration.variant_successor import VariantSuccessorError
 from money_machine.persistence.repositories.events import EventAppendError
 from money_machine.persistence.tables import Job
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from money_machine.persistence.unit_of_work import UnitOfWork
 
 
@@ -40,13 +43,68 @@ class EventDispatcher:
         job_id: UUID | None,
         payload: dict[str, object] | None = None,
         occurred_at: datetime | None = None,
+        evidence_root: Path | None = None,
     ) -> tuple[UUID, ...]:
         """Dispatch one event and create any authorized successors.
 
         Returns the IDs of any successor jobs created.
         """
+        if event_name is EventName.VARIANT_LINKS_VERIFIED:
+            if aggregate_type == "incidents":
+                # IncidentResult can cite opening evidence alone. Its resolution
+                # reference does not bind a fresh link read to the A09 attempt.
+                raise VariantSuccessorError(
+                    "incident link verification requires a proven fresh read"
+                )
+            raise VariantSuccessorError("ScreenshotJob requires verified publication links")
+        if event_name is EventName.VARIANTS_COMPLETED:
+            if evidence_root is None:
+                raise VariantSuccessorError("variant completion requires an evidence root")
+            if occurred_at is None:
+                raise VariantSuccessorError("variant completion requires its release timestamp")
+            return await self.factory.dispatch_variants_completed(
+                workflow_id=workflow_id,
+                parent_job_id=job_id,
+                aggregate_id=aggregate_id,
+                aggregate_type=aggregate_type,
+                payload=payload or {},
+                occurred_at=occurred_at,
+                evidence_root=evidence_root,
+            )
+
         if occurred_at is None:
             occurred_at = datetime.now(UTC)
+
+        if event_name is EventName.DEDUPE_PASSED:
+            return await self.factory.dispatch_dedupe_pass(
+                workflow_id=workflow_id,
+                parent_job_id=job_id,
+                aggregate_id=aggregate_id,
+                aggregate_type=aggregate_type,
+                payload=payload or {},
+                occurred_at=occurred_at,
+            )
+
+        if event_name is EventName.BUILD_COMPLETED:
+            return await self.factory.dispatch_build_completion(
+                workflow_id=workflow_id,
+                parent_job_id=job_id,
+                aggregate_id=aggregate_id,
+                aggregate_type=aggregate_type,
+                payload=payload or {},
+                occurred_at=occurred_at,
+            )
+
+        if event_name in {EventName.BUILD_QA_PASSED, EventName.BUILD_QA_FAILED}:
+            return await self.factory.dispatch_qa_verdict(
+                event_name=event_name,
+                workflow_id=workflow_id,
+                parent_job_id=job_id,
+                aggregate_id=aggregate_id,
+                aggregate_type=aggregate_type,
+                payload=payload or {},
+                occurred_at=occurred_at,
+            )
 
         dedupe_key = self._dedupe_key(event_name, aggregate_id, workflow_id, job_id)
         event_already_existed = False

@@ -9,6 +9,7 @@ from uuid import UUID
 
 import pytest
 
+from money_machine.application.build_dispatch import BuildDispatchError
 from money_machine.domain.events import EventName
 from money_machine.orchestration.successor_factory import (
     SuccessorFactory,
@@ -84,21 +85,43 @@ class TestYamlDrivenSuccessors:
         parent_job_id = UUID("00000000-0000-0000-0000-000000000002")
         occurred_at = datetime(2026, 9, 19, 12, 0, tzinfo=UTC)
 
-        # Test DEDUPE_PASSED → ProductBuildJob (single successor)
         result = await factory.create_successors(
-            event_name=EventName.DEDUPE_PASSED,
+            event_name=EventName.DEDUPE_FAILED,
             workflow_id=workflow_id,
             parent_job_id=parent_job_id,
             payload={},
             occurred_at=occurred_at,
         )
 
-        assert len(result) == 1, "DEDUPE_PASSED should create one successor"
+        assert len(result) == 1, "DEDUPE_FAILED should create one successor"
         assert len(added_jobs) == 1, "Should have added one Job to session"
         job = added_jobs[0]
-        assert job.job_type == "ProductBuildJob"
+        assert job.job_type == "ReconceptProductJob"
         assert job.workflow_id == workflow_id
         assert job.status == "PENDING"
+
+    async def test_dedupe_pass_cannot_use_evidence_free_factory(self) -> None:
+        mock_uow = MagicMock()
+        with pytest.raises(BuildDispatchError, match="requires validated event dispatch"):
+            await SuccessorFactory(mock_uow).create_successors(
+                event_name=EventName.DEDUPE_PASSED,
+                workflow_id=UUID(int=1),
+                parent_job_id=UUID(int=2),
+            )
+        mock_uow.session.add.assert_not_called()
+
+    @pytest.mark.parametrize("event", [EventName.BUILD_QA_PASSED, EventName.BUILD_QA_FAILED])
+    async def test_qa_verdict_cannot_use_evidence_free_factory(self, event: EventName) -> None:
+        mock_uow = MagicMock()
+        with pytest.raises(ValueError, match="requires validated event dispatch"):
+            await SuccessorFactory(mock_uow).create_successors(
+                event_name=event,
+                workflow_id=UUID(int=1),
+                parent_job_id=UUID(int=2),
+                aggregate_id=UUID(int=3),
+                aggregate_type="products",
+            )
+        mock_uow.session.add.assert_not_called()
 
     async def test_creates_multiple_successors_for_parallel_events(self) -> None:
         """Events with multiple successors create all of them."""
@@ -210,7 +233,7 @@ class TestYamlDrivenSuccessors:
         # First call
         mock_uow.session.add = track_add_1
         result_1 = await factory.create_successors(
-            event_name=EventName.BUILD_COMPLETED,
+            event_name=EventName.REPAIR_APPLIED,
             workflow_id=workflow_id,
             parent_job_id=parent_job_id,
             occurred_at=occurred_at,
@@ -219,7 +242,7 @@ class TestYamlDrivenSuccessors:
         # Second call with same inputs
         mock_uow.session.add = track_add_2
         result_2 = await factory.create_successors(
-            event_name=EventName.BUILD_COMPLETED,
+            event_name=EventName.REPAIR_APPLIED,
             workflow_id=workflow_id,
             parent_job_id=parent_job_id,
             occurred_at=occurred_at,
@@ -386,6 +409,21 @@ class TestYamlLoadFailures:
 class TestDispatchIdempotency:
     """Test that idempotent dispatch doesn't re-create successor jobs."""
 
+    async def test_dedupe_pass_without_proof_is_rejected_before_append(self) -> None:
+        from money_machine.orchestration.event_dispatcher import EventDispatcher
+
+        mock_uow = MagicMock()
+        with pytest.raises(BuildDispatchError, match="requires a canonical spec_id"):
+            await EventDispatcher(mock_uow).dispatch(
+                event_name=EventName.DEDUPE_PASSED,
+                aggregate_type="Job",
+                aggregate_id=UUID(int=1),
+                workflow_id=UUID(int=2),
+                job_id=UUID(int=1),
+            )
+        mock_uow.events.append.assert_not_called()
+        mock_uow.session.add.assert_not_called()
+
     async def test_idempotent_dispatch_creates_successors_once(self) -> None:
         """Dispatching same event twice creates successors only on first dispatch."""
         from money_machine.orchestration.event_dispatcher import EventDispatcher
@@ -413,7 +451,7 @@ class TestDispatchIdempotency:
         # First dispatch: event is new, successors created
         mock_uow.events.append = AsyncMock()
         result_1 = await dispatcher.dispatch(
-            event_name=EventName.DEDUPE_PASSED,
+            event_name=EventName.DEDUPE_FAILED,
             aggregate_type="product_specs",
             aggregate_id=aggregate_id,
             workflow_id=workflow_id,
@@ -433,7 +471,7 @@ class TestDispatchIdempotency:
         mock_uow.events.append = AsyncMock(side_effect=EventAppendError("Duplicate"))
 
         result_2 = await dispatcher.dispatch(
-            event_name=EventName.DEDUPE_PASSED,
+            event_name=EventName.DEDUPE_FAILED,
             aggregate_type="product_specs",
             aggregate_id=aggregate_id,
             workflow_id=workflow_id,
