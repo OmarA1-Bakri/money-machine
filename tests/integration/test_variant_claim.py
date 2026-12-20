@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from money_machine.application.product_inference import InferenceRuntime
 from money_machine.domain.enums import (
     AgentRunStatus,
     AutonomyMode,
@@ -82,10 +83,12 @@ async def test_worker_leaves_promoted_simulation_variant_available(
         _now: object,
         *,
         simulation_evidence_root: Path | None,
+        inference: InferenceRuntime | None,
     ) -> None:
         assert job.id == eligible_id, "worker claimed the unsupported simulation variant"
         assert job.lease_owner == worker_id
         assert simulation_evidence_root is None
+        assert inference is None
         raise WorkerClaimObserved
 
     async def unexpected_idle(_delay: float) -> None:
@@ -161,10 +164,12 @@ async def test_worker_leaves_promoted_non_simulation_variant_available(
         _now: object,
         *,
         simulation_evidence_root: Path | None,
+        inference: InferenceRuntime | None,
     ) -> None:
         assert job.id == eligible_id, f"worker claimed unsupported {mode} simulation variant"
         assert job.lease_owner == worker_id
         assert simulation_evidence_root is not None
+        assert inference is None
         raise WorkerClaimObserved
 
     async def unexpected_idle(_delay: float) -> None:
@@ -269,10 +274,12 @@ async def test_worker_leaves_promoted_unsupported_job_available(
         _now: object,
         *,
         simulation_evidence_root: Path | None,
+        inference: InferenceRuntime | None,
     ) -> None:
         assert job.id == eligible_id, f"worker claimed unsupported {mode} {job_type}"
         assert job.lease_owner == worker_id
         assert (simulation_evidence_root is not None) == simulated_builds
+        assert inference is None
         raise WorkerClaimObserved
 
     async def unexpected_idle(_delay: float) -> None:
