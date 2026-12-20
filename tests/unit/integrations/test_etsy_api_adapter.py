@@ -345,5 +345,5 @@ async def test_draft_pagination_reconciles_all_pages(fault: str | None) -> None:
     if fault is None:
         assert await adapter.read_draft(TARGET) == TARGET
     else:
-        with pytest.raises(EtsyAPIRefused, match="draft_(inventory|binding)"):
+        with pytest.raises(EtsyAPIRefused, match=r"draft_(inventory|binding)"):
             await adapter.read_draft(TARGET)

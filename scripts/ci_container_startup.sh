@@ -40,9 +40,35 @@ cleanup() {
         compose 20s logs --no-color --tail=60 postgres migrate api web >&2 || :
     fi
     cleanup_status=0
-    compose 60s down --volumes --rmi local || cleanup_status=$?
-    rm -f "$scratch/isolation.yaml" "$scratch/failure.yaml"
-    rmdir "$scratch"
+    project_filter="label=com.docker.compose.project=$COMPOSE_PROJECT_NAME"
+    # A timed-out Compose client can leave a worker holding a network and volume.
+    workers=$(docker_ci 15s ps --all --quiet --filter "$project_filter" \
+        --filter label=com.docker.compose.service=worker) || cleanup_status=$?
+    for container in $workers; do
+        docker_ci 15s rm --force "$container" || cleanup_status=$?
+    done
+    compose 60s down --volumes --remove-orphans --rmi local || cleanup_status=$?
+    for resource in container network volume; do
+        set -- ls --filter "$project_filter" --quiet
+        if [ "$resource" = container ]; then
+            set -- "$@" --all
+        fi
+        remaining=$(docker_ci 15s "$resource" "$@") || cleanup_status=$?
+        if [ -n "$remaining" ]; then
+            printf 'Rehearsal %ss remain:\n%s\n' "$resource" "$remaining" >&2
+            cleanup_status=1
+        fi
+    done
+    rm -f "$scratch/isolation.yaml" "$scratch/failure.yaml" || cleanup_status=$?
+    if [ -d "$scratch/empty-agent-prompts" ]; then
+        rmdir "$scratch/empty-agent-prompts" || cleanup_status=$?
+    fi
+    rmdir "$scratch" || cleanup_status=$?
+    if [ "$cleanup_status" -eq 0 ]; then
+        echo "Verified rehearsal cleanup of containers, networks, and volumes."
+    else
+        echo "Rehearsal cleanup failed (exit $cleanup_status)." >&2
+    fi
     if [ "$result" -eq 0 ]; then
         result=$cleanup_status
     fi
@@ -106,9 +132,45 @@ echo "Alembic succeeded, API readiness passed against Postgres, and the console 
 
 idle=$(compose 15s ps --all --quiet worker scheduler)
 [ -z "$idle" ] || fail "A worker or scheduler container started automatically."
-worker_status=0
-worker_log=$(compose 45s run --rm --no-deps -T worker 2>&1) || worker_status=$?
+
+connected_marker='Database connectivity verified; starting worker loop'
+commissioned="$COMPOSE_PROJECT_NAME-commissioned"
+compose 30s run --detach --name "$commissioned" --no-deps -T worker
+attempt=1
+while :; do
+    worker_log=$(docker_ci 3s logs "$commissioned" 2>&1)
+    worker_state=$(docker_ci 3s inspect --format '{{.State.Status}}' "$commissioned")
+    if [ "$worker_state" = exited ] || [ "$worker_state" = dead ]; then
+        printf '%s\n' "$worker_log"
+        fail "The commissioned worker exited before completing the startup probe."
+    fi
+    if [ "$worker_state" = running ] && printf '%s\n' "$worker_log" | grep -Fq "$connected_marker"; then
+        printf '%s\n' "$worker_log"
+        break
+    fi
+    if [ "$attempt" -ge 30 ]; then
+        printf '%s\n' "$worker_log"
+        fail "The commissioned worker did not emit the database connectivity marker."
+    fi
+    attempt=$((attempt + 1))
+    sleep 1
+done
+docker_ci 15s rm --force "$commissioned"
+
+mkdir "$scratch/empty-agent-prompts"
+refusing="$COMPOSE_PROJECT_NAME-missing-evidence"
+compose 30s run --detach --name "$refusing" --no-deps -T \
+    --volume "$scratch/empty-agent-prompts:/app/prompts/agents:ro" worker
+wait_status=0
+worker_status=$(docker_ci 30s wait "$refusing") || wait_status=$?
+worker_log=$(docker_ci 10s logs "$refusing" 2>&1)
 printf '%s\n' "$worker_log"
-[ "$worker_status" -eq 78 ] || fail "Expected worker commissioning refusal (exit 78), got $worker_status."
+[ "$wait_status" -eq 0 ] || exit "$wait_status"
+[ "$worker_status" = 78 ] || fail "Expected worker commissioning refusal (exit 78), got $worker_status."
+printf '%s\n' "$worker_log" | grep -Fq 'file not found at prompts/agents/' ||
+    fail "The worker did not identify missing prompt evidence."
 printf '%s\n' "$worker_log" | grep -Fq 'Commissioning evidence gates FAILED' ||
     fail "The worker did not report a commissioning refusal."
+if printf '%s\n' "$worker_log" | grep -Fq "$connected_marker"; then
+    fail "Refusing worker reached the database."
+fi

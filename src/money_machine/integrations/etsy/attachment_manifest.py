@@ -11,7 +11,26 @@ from uuid import UUID
 MAX_FILES = 5
 _MAX_FILE_BYTES = 20_000_000
 _EXTENSIONS = frozenset(
-    "bmp doc gif jpeg jpg mobi mov mp3 mpeg pdf png psp rtf stl txt zip epub ibook".split()
+    {
+        "bmp",
+        "doc",
+        "gif",
+        "jpeg",
+        "jpg",
+        "mobi",
+        "mov",
+        "mp3",
+        "mpeg",
+        "pdf",
+        "png",
+        "psp",
+        "rtf",
+        "stl",
+        "txt",
+        "zip",
+        "epub",
+        "ibook",
+    }
 )
 _FILENAME = re.compile(r"[A-Za-z0-9_.-]{1,70}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
